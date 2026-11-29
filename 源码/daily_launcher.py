@@ -39,7 +39,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.20.4"
+APP_VERSION = "v2.20.5"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -272,6 +272,8 @@ DEFAULT_CONFIG = {
     "monitor_poll": 20,                # 多久看一次日志（秒）
     "monitor_max_hours": 10,           # 监视最长等多久
     "timeouts": {"boot": 300, "adb": 180},
+    # 老字段：v2.20.5 起「关闭模拟器和脚本」按钮无条件连脚本一起关，
+    # 这个值只留着兼容旧配置，不再改变按钮行为。
     "close_tools_with_emulator": False,
     "auto_start_on_launch": True,
     # 打开软件 3 秒后悄悄查一次 GitHub 有没有新版：**不弹窗**，
@@ -2126,6 +2128,24 @@ def okww_running():
     return bool(okww_windows())
 
 
+def okww_pids():
+    """ok-ww 的进程 pid：从窗口标题反查，不按 pythonw.exe 名字找。
+
+    启动器是用自带的 pythonw.exe 跑 main.py 的，而 pythonw.exe 是个通用进程名，
+    按名字 taskkill 会把别的 Python 程序一起杀掉。窗口标题 "OK-WW" 才是它的身份。
+    """
+    pids = set()
+    for h, _title in okww_windows():
+        try:
+            pid = wt.DWORD(0)
+            user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            if pid.value:
+                pids.add(int(pid.value))
+        except Exception:
+            pass
+    return sorted(pids)
+
+
 # -- 选目录（设置页用）--------------------------------------------------------
 ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 
@@ -3486,6 +3506,60 @@ class Runner:
         self.log("  ⚠ %s 还在运行（等了 %d 秒没退出）" % (label, wait))
         return False
 
+    def close_scripts(self, quiet=False):
+        """清掉 MAA / MaaFgo / MaaEnd / ok-ww 的残留进程。
+
+        这几个都是单实例程序：任务跑完后窗口还在，再带 `--autostart` 起一次
+        只会被"已在运行，跳过"吞掉（ok-ww 更明确：互斥量会顶掉第二个实例），
+        于是「夜间启动」看着在跑，其实只是把昨天的旧窗口摆到前台。
+
+        这里只动脚本进程，不碰游戏、模拟器、鹰角启动器、MuMu 主程序和桌宠。
+        按自己配置的 exe 名字找 MAA / MaaFgo / MaaEnd；ok-ww 按窗口标题反查
+        pid，免得把无关的 pythonw.exe 一起杀了。
+
+        返回真正关掉的程序个数（本来就没开的都不算）。
+        """
+        targets = []
+        for key, label in (("maa", "MAA"), ("maafgo", "MaaFgo"), ("maaend", "MaaEnd")):
+            name = os.path.basename((self.cfg.get(key) or {}).get("path", "") or "")
+            if name:
+                targets.append((label, name, key))
+        closed = 0
+        for label, name, key in targets:
+            pids = proc_pids(name)
+            if not pids:
+                continue
+            self.log("  关闭残留的 %s（pid %s）…"
+                     % (label, ", ".join(str(x) for x in pids)))
+            kill_pids(pids, self.log)
+            t0 = time.time()
+            while time.time() - t0 < 20:
+                if not proc_pids(name):
+                    closed += 1
+                    break
+                time.sleep(0.25)
+            else:
+                self.log("  ⚠ %s 还在运行（没能在 20 秒内退出）" % label)
+            self.step(key, "idle", "")
+        pids = okww_pids()
+        if pids:
+            self.log("  关闭残留的 ok-ww（pid %s）…"
+                     % ", ".join(str(x) for x in pids))
+            kill_pids(pids, self.log)
+            t0 = time.time()
+            while time.time() - t0 < 20:
+                if not okww_pids():
+                    closed += 1
+                    break
+                time.sleep(0.25)
+            else:
+                self.log("  ⚠ ok-ww 还在运行（没能在 20 秒内退出）")
+            self.step("okww", "idle", "")
+        if closed and not quiet:
+            self.log("已清掉 %d 个残留脚本进程：不清的话脚本的「已在运行」"
+                     "会让下一轮的自动任务失效" % closed)
+        return closed
+
     def _restart_maaend(self, m):
         """清场 + 重新拉起 MaaEnd，用于失败重跑"""
         if self.stop_flag:
@@ -3887,6 +3961,10 @@ class Runner:
             self.emit("busy", True)
             # 先收桌宠再启动任何东西：它盖住的右下角按钮，后面的每一步都要点
             hide_deskpets(self.cfg, self.log)
+            # 上一轮跑完，脚本进程往往还留在前台（都是单实例 GUI）。不清掉的话，
+            # 下面带 --autostart 的启动会被"已在运行，跳过"吞掉 —— 夜间启动
+            # 就只是把昨天的旧窗口摆到前面，任务根本不会重跑。
+            self.close_scripts()
             rounds = self.planned_rounds()
             if rounds is None:
                 self._one_pass(None)
@@ -4834,7 +4912,7 @@ class Runner:
         try:
             self.stop_flag = False
             self.emit("busy", True)
-            self.emit("status", "正在关闭…")
+            self.emit("status", "正在关闭模拟器和脚本…")
             mgr = mumu_manager(self.cfg.get("mumu_root", ""))
             if os.path.isfile(mgr):
                 self.log("关闭所有 MuMu 实例…")
@@ -4842,16 +4920,14 @@ class Runner:
                 if rc != 0:
                     self.log("MuMuManager 关闭失败，直接结束设备进程")
                     run_hidden(["taskkill", "/F", "/IM", "MuMuNxDevice.exe"], 30)
-            if self.cfg.get("close_tools_with_emulator"):
-                for key in ("maa", "maafgo", "maaend"):
-                    exe = self.cfg.get(key, {}).get("path", "")
-                    if exe and proc_running(os.path.basename(exe)):
-                        run_hidden(["taskkill", "/IM", os.path.basename(exe), "/F"], 30)
-                        self.log("已结束 %s" % os.path.basename(exe))
+            # 按钮上写着「关闭模拟器和脚本」——脚本就无条件一起关。
+            # 老配置里的 close_tools_with_emulator 不再改变这个按钮的语义。
+            self.close_scripts(quiet=True)
             for inst in self.cfg.get("instances", []):
                 self.step("vm%d" % int(inst["index"]), "idle", "未启动")
-            self.step("maa", "idle", "")
-            self.step("maafgo", "idle", "")
+            for key in ("maa", "maafgo", "maaend", "okww"):
+                self.step(key, "idle", "")
+            self.log("模拟器和脚本都已关闭（游戏 / 鹰角启动器 / 桌宠不动）")
             self.log("已关闭")
             self.emit("status", "已关闭")
         except Exception:
@@ -6019,14 +6095,14 @@ class App(VisualShell):
             _w = min(self.S(300), (_r - _l) // 2)
             rects["upd_hint"] = (_r - _w, _t, _r, _b)
         for i, (key, bw) in enumerate(
-                (("start", 200), ("cancel", 118), ("shutdown", 118),
+                (("start", 200), ("cancel", 118), ("shutdown", 155),
                  ("edit", 104), ("night", 110))):
             rects[key] = (x, by, x + bw, by + b_h)
             x += bw + (12 if i == 0 else 10)
 
         if self.page == "main":
             rects["hero"] = (left, 94, W-pad, 178)
-            button_widths = (("start", 242), ("night", 142), ("cancel", 120), ("shutdown", 150))
+            button_widths = (("start", 215), ("night", 130), ("cancel", 110), ("shutdown", 195))
             x = left
             for name, width in button_widths:
                 width = int((W-pad-left-36)*width/654)

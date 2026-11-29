@@ -425,7 +425,7 @@ class VisualShell(TaskPlanner):
     def draw_main_actions(self, dc):
         a,C=self.api(),self.api().C
         for key,label,primary in [('start','▶  启动所选任务',True),('night','夜间启动',False),
-                                  ('cancel','取消启动',False),('shutdown','关闭模拟器',False)]:
+                                  ('cancel','取消启动',False),('shutdown','关闭模拟器和脚本',False)]:
             enabled=(not self.busy if key!='cancel' else self.busy)
             fill=C['accent'] if primary and enabled else (C['accent_l'] if primary else C['card'])
             if self.hover==key and enabled:
