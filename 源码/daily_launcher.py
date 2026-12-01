@@ -40,7 +40,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.21.0"
+APP_VERSION = "v2.21.1"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -303,7 +303,8 @@ DEFAULT_CONFIG = {
                 "activity": "",        # 空 = monkey 启动（am start 拉 splash 会偶发不生效）
                 "start_wait": 18,
                 "flow": [
-                    {"dismiss": ["跳过"]},
+                    # 「未成年人模式」提示不一定每次都弹，弹了就点「我知道了」
+                    {"dismiss": ["我知道了", "跳过"]},
                     # 开屏广告没有任何文字节点，等 6 秒还没到首页就点右上角「跳过」
                     {"wait_text": ["版区"], "timeout": 30, "probe_tap": [652, 55],
                      "recover": True},
@@ -3203,6 +3204,19 @@ _NET_ERROR = ("网络出问题", "网络异常", "请检查网络", "加载失�
 # 隐私协议 / 用户协议这类授权确认**不由程序代点**：只识别出来报告，
 # 让用户自己在模拟器里点一次，之后就不会再弹。
 _CONSENT = ("亲爱的用户", "用户协议", "隐私政策", "服务协议")
+# 纯提示类弹窗（未成年人模式、新手引导、"以后再说"），点掉不影响任何授权，
+# 而且不点就整页被盖住点不到别的东西。每次出现都顺手关了。
+_POPUP_ACK = ("我知道了", "以后再说", "暂不开启")
+
+
+def _dismiss_popups(cfg, nodes, idx=None):
+    """把「我知道了 / 以后再说」这类提示框点掉；点到了返回按钮文字"""
+    for t in _POPUP_ACK:
+        nd = ui_find(nodes, t, exact=True)
+        if nd is not None:
+            adb_tap(cfg, *ui_center(nd), idx=idx)
+            return t
+    return ""
 
 
 def sign_page_total(nodes):
@@ -3234,6 +3248,11 @@ def claim_current(cfg, log=None, idx=None):
     log = log or (lambda s: None)
     nodes = ui_nodes(ui_dump(cfg, idx))
     total = sign_page_total(nodes)
+    if total is None and _dismiss_popups(cfg, nodes, idx):
+        # 弹窗盖着签到页：点掉再看一次
+        time.sleep(1.5)
+        nodes = ui_nodes(ui_dump(cfg, idx))
+        total = sign_page_total(nodes)
     if total is None:
         if ui_has(nodes, *_NOT_LOGGED_IN):
             return False, "需要先登录"
@@ -3272,6 +3291,10 @@ def _flow_wait(cfg, needles, timeout, idx=None, probe_tap=None, probe=6):
         nodes = ui_nodes(ui_dump(cfg, idx))
         if ui_has(nodes, *needles):
             return nodes, True
+        # 弹个「未成年人模式 / 我知道了」就把整页盖住了，不点掉永远等不到目标
+        if _dismiss_popups(cfg, nodes, idx):
+            time.sleep(1.5)
+            continue
         if probe_tap and not tapped and _boot_time.time() - start >= probe:
             # 只在「屏幕上几乎没有文字」时才点跳过：那是开屏广告/纯图片引导页。
             # 点之前**再抓一次**：广告可能刚好结束，这时 (652,55) 会点到搜索框。
@@ -3293,14 +3316,19 @@ def _run_flow(cfg, app, name, log, stop_flag, idx=None):
         if stop_flag and stop_flag():
             return False, ["已取消"]
         if "dismiss" in st:
-            nodes = ui_nodes(ui_dump(cfg, idx))
-            for t in st["dismiss"]:
-                nd = ui_find(nodes, t, exact=True)
-                if nd:
-                    adb_tap(cfg, *ui_center(nd), idx=idx)
-                    log("  %s：点掉「%s」提示" % (name, t))
-                    time.sleep(2)
+            for _ in range(len(st["dismiss"])):
+                nodes = ui_nodes(ui_dump(cfg, idx))
+                hit = ""
+                for t in st["dismiss"]:
+                    nd = ui_find(nodes, t, exact=True)
+                    if nd is not None:
+                        adb_tap(cfg, *ui_center(nd), idx=idx)
+                        hit = t
+                        break
+                if not hit:
                     break
+                log("  %s：点掉「%s」提示" % (name, hit))
+                time.sleep(2)
             continue
         if "wait_text" in st:
             nodes, hit = _flow_wait(cfg, st["wait_text"], st.get("timeout", 15), idx,
@@ -3348,6 +3376,15 @@ def _run_flow(cfg, app, name, log, stop_flag, idx=None):
                 return False, notes
             continue
     return ok, notes
+
+
+def shutdown_after_flag(cfg, key):
+    """某个任务跑完要不要关它用的实例。
+
+    只管「每项开关」这一层；总闸 shutdown_emulator_when_done 由调用方结合判断。
+    MaaFgo 默认不关 —— 社区签到还要接着用同一台实例。
+    """
+    return bool((cfg.get("shutdown_after") or {}).get(key, True))
 
 
 def community_signin(cfg, log=None, stop_flag=None, step=None):
@@ -4864,7 +4901,7 @@ class Runner:
                     picked.append("实例%d(%s)" % (int(inst["index"]),
                                                  inst.get("name") or "模拟器"))
             for key, label in (("maa", "MAA"), ("maafgo", "MaaFgo"),
-                               ("okww", "ok-ww")):
+                               ("okww", "ok-ww"), ("community", "社区签到")):
                 if want(key):
                     picked.append(label)
             for it in cfg.get("custom_items", []) or []:
@@ -4929,6 +4966,16 @@ class Runner:
             ports, left, info = {}, {}, {}
             insts = ([i for i in cfg.get("instances", []) if vm_on(i)]
                      if mumu_ok else [])
+            # 社区签到要在实例 N 里跑。只勾了「社区签到」而没勾那个实例时，
+            # 也得把它拉起来 —— 否则一进去就是「ADB 连不上实例 N」。
+            if mumu_ok and want("community"):
+                ci = int((cfg.get("community") or {}).get("emulator_index", 1))
+                if all(int(i["index"]) != ci for i in insts):
+                    _ci = next((x for x in cfg.get("instances", [])
+                                if int(x.get("index", -1)) == ci), None)
+                    if _ci is not None:
+                        insts.append(_ci)
+                        self.log("社区签到要用实例%d，这次一起把它启动起来" % ci)
             # 记下这一趟真正拉起过的实例：分轮模式每轮结束时要按它判断能关谁
             self._booted_vms |= {int(i["index"]) for i in insts}
             self._spawned = None
@@ -5041,6 +5088,14 @@ class Runner:
                     ok, detail = community_signin(
                         cfg, self.log, lambda: self.stop_flag, self.step)
                     self.done["community"] = ok
+                    # 没有 MaaFgo 兜着，这里就是这台实例的最后一站：
+                    # 按开关收尾，不然只勾签到的话实例会一直开着。
+                    if (bool(cfg.get("shutdown_emulator_when_done", True))
+                            and shutdown_after_flag(cfg, "community")):
+                        self.release_instance(
+                            "community",
+                            int((cfg.get("community") or {})
+                                .get("emulator_index", 1)), "社区签到")
 
             # ---- ok-ww（鸣潮）：PC 前台独占，排在最后 ----
             if not self.stop_flag and want("okww"):

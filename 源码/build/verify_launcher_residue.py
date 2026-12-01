@@ -34,7 +34,11 @@ def check(name, ok, detail=""):
         print("FAIL: %s  %s" % (name, detail))
 
 
-check('版本号升到 v2.20.6', a.APP_VERSION == 'v2.20.6', a.APP_VERSION)
+def _vt(v):
+    return tuple(int(x) for x in v.lstrip("v").split(".") if x.isdigit())
+
+
+check("版本号 ≥ v2.21.0", _vt(a.APP_VERSION) >= (2, 21, 0), a.APP_VERSION)
 
 src = inspect.getsource(a.close_hypergryph_launcher)
 check('兜底查 Games.exe', '"Games.exe"' in src)

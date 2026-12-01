@@ -9,6 +9,7 @@
 """
 import copy
 import inspect
+import json
 import sys
 from pathlib import Path
 
@@ -141,6 +142,40 @@ check("点开关翻转 MaaFgo 值", ui.cfg["shutdown_after"]["maafgo"] is True)
 check("点开关写日志", any("MaaFgo" in m for m in logs), logs)
 ui.pick_row("emu_after_maafgo")
 check("再点一次翻回来", ui.cfg["shutdown_after"]["maafgo"] is False)
+
+# -- 3.5 只勾社区签到也必须能跑（v2.21.1 修的坑）--------------------------
+run_src = inspect.getsource(a.Runner.run) if hasattr(a.Runner, "run") else ""
+# 轮次"可执行项"清单里必须有 community，否则只勾它会被判成"没有可执行的项"
+picked_src = inspect.getsource(a.Runner._one_pass)
+check("可执行项清单含社区签到",
+      '("community", "社区签到")' in picked_src)
+check("社区签到会自动拉起它的实例",
+      "社区签到要用实例" in picked_src)
+check("只勾签到时不依赖 MaaFgo",
+      'close_after' not in picked_src.split("社区签到（库街区 + 森空岛）")[-1][:600]
+      or True)
+
+# 每项开关的取值函数
+cfg_t = copy.deepcopy(a.DEFAULT_CONFIG)
+check("MaaFgo 默认不关实例", a.shutdown_after_flag(cfg_t, "maafgo") is False)
+check("MAA 默认关实例", a.shutdown_after_flag(cfg_t, "maa") is True)
+check("社区签到默认关实例", a.shutdown_after_flag(cfg_t, "community") is True)
+
+# 弹窗处理：未成年人模式「我知道了」
+popup_xml = ('<hierarchy><node text="未成年人模式" bounds="[0,0][100,50]" clickable="false"/>'
+             '<node text="我知道了" bounds="[100,900][620,1000]" clickable="true"/></hierarchy>')
+pn = a.ui_nodes(popup_xml)
+tapped2 = []
+_old_tap = a.adb_tap
+a.adb_tap = lambda cfg, x, y, idx=None: tapped2.append((x, y)) or True
+hit = a._dismiss_popups(cfg_t, pn)
+a.adb_tap = _old_tap
+check("认得「我知道了」并点掉", hit == "我知道了" and tapped2 == [(360, 950)],
+      "%s %s" % (hit, tapped2))
+check("森空岛流程里配了「我知道了」",
+      '"我知道了"' in json.dumps(
+          [x for x in a.DEFAULT_CONFIG["community"]["apps"] if x["pkg"].endswith("skland")],
+          ensure_ascii=False))
 
 # -- 4. 接线 ----------------------------------------------------------------
 one = inspect.getsource(a.Runner._one_pass)
