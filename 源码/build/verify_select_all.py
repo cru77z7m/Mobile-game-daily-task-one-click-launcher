@@ -155,7 +155,7 @@ try:
           any('未动' in str(m) for m in logs), str(logs)[-160:])
 
     print('\n--- 全被隐藏时不能反着来 ---')
-    ui.cfg['hidden_items'] = ['maaend', 'maa', 'maafgo', 'okww', 'vm0', 'vm1', 'custom:demo']
+    ui.cfg['hidden_items'] = ['maaend', 'maa', 'maafgo', 'okww', 'community', 'vm0', 'vm1', 'custom:demo']
     ui._round_map = None
     check('一个都不显示时 all_checked 为 False（空集不能算全选）',
           ui.all_checked() is False)

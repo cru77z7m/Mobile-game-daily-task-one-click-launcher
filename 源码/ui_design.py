@@ -245,6 +245,9 @@ class VisualShell(TaskPlanner):
             return '当前：'+('第 %d 轮'%r if r else '不参与'),'选择轮次 ▾',True
         if key in ('t_hint','n_hint'):
             return '功能说明','',False
+        if key.startswith('emu_after_'):
+            on=bool((cfg.get('shutdown_after') or {}).get(key[10:],True))
+            return '当前：'+('跑完关闭' if on else '留着不动'),'点击'+('留着不动' if on else '跑完关闭'),True
         if key in ('ui_motion','ui_mica') or key.startswith('t_flag:'):
             if key.startswith('t_flag:'):
                 section,field=key[7:].split('.',1)

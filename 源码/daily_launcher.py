@@ -16,6 +16,7 @@ _BOOT_T = _boot_time.time()
 import ctypes
 import ctypes.wintypes as wt
 import atexit
+import copy
 import json
 import os
 import re
@@ -39,7 +40,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.20.6"
+APP_VERSION = "v2.21.0"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -147,7 +148,7 @@ DEBUG_TIMING = bool(os.environ.get("DL_TIMING"))
 # 配置结构版本：升级 exe 时靠它判断要不要跑迁移。
 # 只做"加字段/改语义"的小步升级，每次 bump 都要在 migrate_config() 里补一段。
 # 这个值存在 launcher.state.json 里，**不写进 config.json**（用户不该动它）。
-CONFIG_VERSION = 7                # v2.20.1：跑完关掉鹰角启动器写进配置
+CONFIG_VERSION = 8                # v2.21.0：社区签到 + 每项独立关实例开关
 
 # ---- 自动更新 ----
 # 只查 Releases API 的 latest，不要 token（公开仓库匿名够用，60 次/小时/ip）。
@@ -267,11 +268,76 @@ DEFAULT_CONFIG = {
         "game_window_class": "UnrealWindow",
         "game_exe": "Client-Win64-Shipping.exe",
     },
+    # 社区签到（库街区 + 森空岛）：在 FGO 那台 MuMu 实例里做每日签到。
+    # 每个 app 一条 flow，步骤按界面文字走（uiautomator 读节点），
+    # 只有「游戏图标」这种纯图片元素才用坐标。详见 community_signin()。
+    "community": {
+        "enabled": True,
+        "emulator_index": 1,           # 用 FGO 那台实例（两个 app 都装在这）
+        "_flow_ver": 2,                # 流程定义版本：和默认值不一致就整体重建
+        "apps": [
+            {
+                "name": "库街区",
+                "pkg": "com.kurogame.kjq",
+                "activity": "",        # 空 = monkey 启动
+                "start_wait": 10,
+                # 签到工具是个 H5，登录态独立于 App 本身：没登录时怎么点都进不去。
+                # 这种环境问题不该把整趟判失败，另一边的森空岛照旧算完成。
+                "soft": True,
+                "flow": [
+                    {"dismiss": ["我知道了", "以后再说"]},
+                    {"wait_text": ["每日补给", "签到奖励", "连签"], "timeout": 25,
+                     "recover": True},
+                    # 顶部游戏栏：左「战双帕弥什」右「鸣潮」，是纯图片，只能给坐标
+                    {"tap": [263, 112], "wait": 3.5},
+                    {"wait_text": ["签到奖励"], "timeout": 12},
+                    # 「签到奖励」图标 → 每日签到工具页
+                    {"tap_text": ["签到奖励"], "wait": 5},
+                    {"wait_text": ["累计签到"], "timeout": 18},
+                    {"claim": True},
+                ],
+            },
+            {
+                "name": "森空岛",
+                "pkg": "com.hypergryph.skland",
+                "activity": "",        # 空 = monkey 启动（am start 拉 splash 会偶发不生效）
+                "start_wait": 18,
+                "flow": [
+                    {"dismiss": ["跳过"]},
+                    # 开屏广告没有任何文字节点，等 6 秒还没到首页就点右上角「跳过」
+                    {"wait_text": ["版区"], "timeout": 30, "probe_tap": [652, 55],
+                     "recover": True},
+                    {"tap_text": ["版区"], "wait": 3.5},
+                    {"wait_text": ["签到福利", "每日签到"], "timeout": 12},
+                    # 版区第 1 个游戏图标 = 明日方舟（纯图片，只能给坐标）
+                    {"tap": [43, 118], "wait": 3.5},
+                    {"wait_text": ["签到福利"], "timeout": 12},
+                    {"tap_text": ["签到福利"], "wait": 5},
+                    {"wait_text": ["累计签到"], "timeout": 18},
+                    {"claim": True},
+                    # 第 2 个游戏图标 = 明日方舟：终末地
+                    {"back": True, "wait": 2.5},
+                    {"tap": [106, 118], "wait": 3.5},
+                    {"wait_text": ["每日签到"], "timeout": 12},
+                    {"tap_text": ["每日签到"], "wait": 5},
+                    {"wait_text": ["累计签到"], "timeout": 18},
+                    {"claim": True},
+                ],
+            },
+        ],
+    },
     # 等 MAA + MaaFgo 的任务跑完，就把模拟器关掉省资源（程序进程都不动）
     "shutdown_emulator_when_done": True,
     "monitor_poll": 20,                # 多久看一次日志（秒）
     "monitor_max_hours": 10,           # 监视最长等多久
     "timeouts": {"boot": 300, "adb": 180},
+    # v8：每个任务跑完要不要关它用的 MuMu 实例（总闸仍由 shutdown_emulator_when_done 管）
+    # MaaFgo 默认不关 —— 社区签到要接着用同一台实例
+    "shutdown_after": {
+        "maa": True,
+        "maafgo": False,
+        "community": True,
+    },
     # 老字段：v2.20.5 起「关闭模拟器和脚本」按钮无条件连脚本一起关，
     # 这个值只留着兼容旧配置，不再改变按钮行为。
     "close_tools_with_emulator": False,
@@ -459,6 +525,40 @@ def migrate_config(cfg, ver=None):
         notes.append("跑完终末地会顺手关掉鹰角启动器：它首页的循环视频会占着"
                      "显示电源请求，不关的话显示器不会自动息屏"
                      "（maaend.close_launcher_when_done=false 可关掉）")
+
+    # v8（v2.21.0）：新增「社区签到」任务，以及每个任务跑完各自的关实例开关。
+    if ver < 8:
+        _c = cfg.get("community")
+        if not isinstance(_c, dict):
+            _c = cfg["community"] = {}
+        _c.setdefault("enabled", True)
+        _c.setdefault("emulator_index", 1)
+        _s = cfg.get("shutdown_after")
+        if not isinstance(_s, dict):
+            _s = cfg["shutdown_after"] = {}
+        # MaaFgo 跑完默认不关：社区签到要接着用同一台实例
+        _s.setdefault("maa", True)
+        _s.setdefault("maafgo", False)
+        _s.setdefault("community", True)
+        notes.append("新增「社区签到」：FGO 那台实例里自动领库街区 + 森空岛的每日签到；"
+                     "设置页可为 MAA / MaaFgo / 社区签到各自设置跑完要不要关实例"
+                     "（MaaFgo 默认不关，因为签到还要用这台实例）")
+
+    # 社区签到的流程改过一版：最早是"固定坐标 + 像素判色"，一改版就点错地方
+    # 而且错得静默；现在是"uiautomator 读界面文字 + 累计签到天数"。
+    # 老配置里留着 steps/grid，新引擎根本不认，统一按当前默认重建。
+    _c = cfg.get("community")
+    if isinstance(_c, dict):
+        # 用 app 配置的 JSON 指纹比对，而不是存一个版本号字段：
+        # load_config 是深合并默认值的，版本号可能被默认值悄悄补上而用户那份
+        # apps 还是旧的，只有比内容才靠谱。（flow 没有界面可改，覆盖无风险）
+        def _sig(apps):
+            return json.dumps(apps or [], ensure_ascii=False, sort_keys=True)
+
+        if _sig(_c.get("apps")) != _sig((DEFAULT_CONFIG.get("community") or {}).get("apps")):
+            _c["apps"] = copy.deepcopy(DEFAULT_CONFIG["community"]["apps"])
+            notes.append("社区签到流程已升级为按界面文字定位（不再依赖固定坐标，"
+                         "app 改版后不会点错地方）")
 
     # v2.18：启动编排。默认关闭 = 保持"一趟跑完"的老行为，不打扰老用户。
     if "pipeline" not in cfg:
@@ -1323,6 +1423,22 @@ def plain_launch_targets(cfg, key):
         else:
             exes.append((p, os.path.dirname(p)))
 
+    if key == "community":
+        # 双击「社区签到」= 只把两个 Android app 在模拟器里打开，不跑签到流程
+        cm = cfg.get("community") or {}
+        idx = int(cm.get("emulator_index", 1))
+        mgr = mumu_manager(cfg.get("mumu_root", ""))
+        errs = []
+        if not os.path.isfile(mgr):
+            errs.append("找不到 MuMuManager.exe")
+        apps = [a for a in cm.get("apps", []) if (a.get("pkg") or "").strip()]
+        if not apps:
+            errs.append("社区签到没有配置任何 app")
+        if errs:
+            return [], None, ("；".join(errs))
+        # 用 vm_index 让 plain_launch 把实例拉起来，再由自定义逻辑开 app
+        return [], idx, None
+
     if key in ("maaend", "maa", "maafgo", "okww"):
         # 四类脚本都只开 exe 本体。尤其注意：
         #   MaaEnd / MaaFgo 的 --autostart、ok-ww 的 -t DailyTask
@@ -1411,6 +1527,24 @@ def plain_launch(cfg, key, log=None):
             if log:
                 log("已拉起 MuMu 实例 %d（只启动模拟器，不打开应用、不等就绪）"
                     % vm_index)
+
+    # 双击「社区签到」：只把两个 Android app 打开，不跑签到流程
+    if key == "community" and vm_index is not None and not err:
+        adb, serial = adb_serial(cfg, vm_index)
+        if serial:
+            for app in (cfg.get("community") or {}).get("apps", []):
+                pkg = (app.get("pkg") or "").strip()
+                if not pkg:
+                    continue
+                act = (app.get("activity") or "").strip()
+                cmd = (["am", "start", "-n",
+                        pkg + (act if act.startswith(".") else "." + act)]
+                       if act else ["monkey", "-p", pkg,
+                                    "-c", "android.intent.category.LAUNCHER", "1"])
+                run_hidden([adb, "-s", serial, "shell"] + cmd, 30)
+                n += 1
+                if log:
+                    log("已打开 %s（仅打开 app，不做签到）" % app.get("name", pkg))
     return n, err
 
 
@@ -2875,6 +3009,453 @@ def close_hypergryph_launcher(cfg, log=None, wait=8):
     return 0
 
 
+# ----------------------------------------------------------------------------
+# 社区签到（库街区 + 森空岛）—— ADB 节点化自动化
+# ----------------------------------------------------------------------------
+# 借鉴 MaaFramework 的 pipeline 思路：每个动作是一个节点，带"点击 + 等待 +
+# 截图判据"。但这里不引入 MaaFw 的几百 MB 运行时，只用现成的 ADB + Pillow：
+#   - 点击/返回：adb shell input tap / keyevent 4
+#   - 截图：adb exec-out screencap -p（720x1280 竖屏）
+#   - 判据：签到格子"第N天"标签的底色 —— 已领取是灰色（三通道接近），
+#           未领取是亮紫/亮青（三通道差大）。跨两个 app 通用。
+
+_SERIAL_CACHE = {}
+
+
+def adb_serial(cfg, idx=None):
+    """返回这台实例的 adb serial，顺手 connect 一次（同一个会话里只连一次）
+
+    签到流程会连着跑几十次 dump，每次都重新 detect_adb + read_adb_port 太慢，
+    这里按 (mumu_root, 实例号) 缓存。
+    """
+    root = cfg.get("mumu_root", "")
+    i = int(idx if idx is not None else (cfg.get("community") or {}).get("emulator_index", 1))
+    key = (root, i)
+    hit = _SERIAL_CACHE.get(key)
+    if hit:
+        return hit
+    adb = detect_adb(root)
+    port = read_adb_port(root, i)
+    if not adb or not port:
+        return adb, None
+    serial = "127.0.0.1:%d" % port
+    run_hidden([adb, "connect", serial], 15)
+    _SERIAL_CACHE[key] = (adb, serial)
+    return adb, serial
+
+
+def adb_shell(cfg, *args, idx=None, timeout=25):
+    """往模拟器里跑一条 shell 命令；连不上返回 None"""
+    adb, serial = adb_serial(cfg, idx)
+    if not serial:
+        return None
+    return run_hidden([adb, "-s", serial, "shell"] + [str(a) for a in args], timeout)
+
+
+def adb_tap(cfg, x, y, idx=None):
+    return adb_shell(cfg, "input", "tap", int(x), int(y), idx=idx) is not None
+
+
+def adb_back(cfg, idx=None):
+    return adb_shell(cfg, "input", "keyevent", "4", idx=idx) is not None
+
+
+def adb_focus_pkg(cfg, idx=None):
+    """当前前台窗口属于哪个包（读 dumpsys window）；读不到返回空串"""
+    out = adb_shell(cfg, "dumpsys", "window", idx=idx, timeout=25)
+    txt = (out[1] if isinstance(out, tuple) else "") or ""
+    m = re.search(r"mCurrentFocus=Window\{[^}]*?\s([\w.]+)/", txt)
+    return m.group(1) if m else ""
+
+
+def adb_screencap(cfg, idx=None):
+    """ADB 截图，返回 PIL.Image（竖屏 720x1280），失败返回 None"""
+    adb, serial = adb_serial(cfg, idx)
+    if not serial:
+        return None
+    try:
+        p = subprocess.run([adb, "-s", serial, "exec-out", "screencap", "-p"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=30, creationflags=CREATE_NO_WINDOW)
+        if p.returncode != 0 or not p.stdout:
+            return None
+        from io import BytesIO
+        from PIL import Image as _PILImage
+        return _PILImage.open(BytesIO(p.stdout)).convert("RGB")
+    except Exception:
+        return None
+
+
+# --- uiautomator：把界面读成节点表 -------------------------------------------
+# 为什么不用固定坐标：app 一改版、多一个开屏广告、弹一个「青少年模式」提示，
+# 坐标就全错，而且错误是静默的（点到了别处还以为跑完了）。改成读界面节点，
+# 按文字找目标再点它；坐标只留给「游戏图标」这种纯图片元素。
+_NODE_RE = re.compile(r"<node[^>]*>")
+_BOUND_RE = re.compile(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"')
+
+
+def _attr(tag, name):
+    m = re.search(r'\b%s="([^"]*)"' % name, tag)
+    return m.group(1) if m else ""
+
+
+def ui_dump(cfg, idx=None, retry=4):
+    """uiautomator dump 出来的界面 XML；失败返回空串
+
+    坑：dump 在界面切换动画期间会失败（"could not get idle state"），
+    但 /sdcard/ui.xml 里还留着**上一次**的层级，直接 cat 就会读到上一个
+    app 的界面 —— 表现为"明明在森空岛，读到的却是库街区的连签1天"。
+    所以每次先删文件，再看 dump 的输出里有没有成功字样。
+    """
+    adb, serial = adb_serial(cfg, idx)
+    if not serial:
+        return ""
+    for _ in range(max(1, retry)):
+        try:
+            # 一次 exec-out 直接把 XML 打回 stdout：比「dump 到文件 + cat」少两次
+            # 往返，每次快 1~2 秒。整个签到流程要抓几十次，积少成多。
+            p = subprocess.run([adb, "-s", serial, "exec-out", "uiautomator",
+                                "dump", "/dev/tty"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=60, creationflags=CREATE_NO_WINDOW)
+            txt = p.stdout.decode("utf-8", "replace")
+            if "<hierarchy" in txt:
+                return txt[txt.index("<?xml"):] if "<?xml" in txt else txt
+        except Exception:
+            pass
+        # 界面在播动画时 uiautomator 会 "could not get idle state"，
+        # 等一下再试 —— 森空岛首页一直在滚动，一次失败的不少见。
+        time.sleep(1.2)
+    return ""
+
+
+def ui_nodes(xml):
+    """XML → [{text, desc, x1, y1, x2, y2, w, h, clickable}]"""
+    out = []
+    for m in _NODE_RE.finditer(xml or ""):
+        tag = m.group(0)
+        b = _BOUND_RE.search(tag)
+        if not b:
+            continue
+        x1, y1, x2, y2 = (int(v) for v in b.groups())
+        if x2 <= x1 or y2 <= y1:
+            continue
+        out.append({
+            "text": _attr(tag, "text"),
+            "desc": _attr(tag, "content-desc"),
+            "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+            "w": x2 - x1, "h": y2 - y1,
+            "clickable": _attr(tag, "clickable") == "true",
+        })
+    return out
+
+
+def ui_has(nodes, *needles):
+    """界面上有没有这几个字（文本或 content-desc，包含即算）"""
+    for n in nodes:
+        s = (n["text"] or "") + (n["desc"] or "")
+        if not s:
+            continue
+        for k in needles:
+            if k and k in s:
+                return True
+    return False
+
+
+def ui_center(n):
+    return (n["x1"] + n["x2"]) // 2, (n["y1"] + n["y2"]) // 2
+
+
+def ui_find(nodes, *needles, exact=False):
+    """按文字找节点；exact=True 要求整段相等，否则包含即可"""
+    for n in nodes:
+        for src in (n["text"], n["desc"]):
+            if not src:
+                continue
+            for k in needles:
+                if not k:
+                    continue
+                if (src.strip() == k) if exact else (k in src):
+                    return n
+    return None
+
+
+def ui_container(nodes, label):
+    """label 所在的最小可点容器（点格子要连图标一起点，只点文字不行）"""
+    cx, cy = ui_center(label)
+    best = None
+    for n in nodes:
+        if not n["clickable"]:
+            continue
+        if n["x1"] <= cx <= n["x2"] and n["y1"] <= cy <= n["y2"]:
+            if best is None or n["w"] * n["h"] < best["w"] * best["h"]:
+                best = n
+    return best
+
+
+# --- 签到页判据 --------------------------------------------------------------
+# 两个 app 的签到页都有「本月已累计签到 N 天」，第 N+1 天就是下一个该领的格子。
+# 这比"看格子灰度"稳得多：不依赖分辨率、配色、蒙版样式。
+_SIGN_TOTAL_RE = re.compile(r"累计签到\s*(\d+)\s*天")
+
+_NOT_LOGGED_IN = ("请输入手机号", "获取验证码", "手机号登录", "登录后")
+_NET_ERROR = ("网络出问题", "网络异常", "请检查网络", "加载失败")
+# 隐私协议 / 用户协议这类授权确认**不由程序代点**：只识别出来报告，
+# 让用户自己在模拟器里点一次，之后就不会再弹。
+_CONSENT = ("亲爱的用户", "用户协议", "隐私政策", "服务协议")
+
+
+def sign_page_total(nodes):
+    """读数：本月已累计签到 N 天 → N；读不到返回 None"""
+    anchor = None
+    for n in nodes:
+        if "累计签到" in (n["text"] or ""):
+            anchor = n
+            m = _SIGN_TOTAL_RE.search(n["text"])
+            if m:
+                return int(m.group(1))
+            break
+    if anchor is None:
+        return None
+    # 有的页面把数字拆成独立节点（"本月已累计签到" + "0" + "1" + "天"），
+    # 把同一行右侧的节点拼起来再读一次。
+    cy = (anchor["y1"] + anchor["y2"]) // 2
+    line = [x for x in nodes
+            if abs(((x["y1"] + x["y2"]) // 2) - cy) <= 24 and x["x1"] >= anchor["x1"]]
+    line.sort(key=lambda x: x["x1"])
+    m = _SIGN_TOTAL_RE.search("".join(x["text"] for x in line))
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def claim_current(cfg, log=None, idx=None):
+    """在当前签到页领今天那一格。返回 (ok, detail)"""
+    log = log or (lambda s: None)
+    nodes = ui_nodes(ui_dump(cfg, idx))
+    total = sign_page_total(nodes)
+    if total is None:
+        if ui_has(nodes, *_NOT_LOGGED_IN):
+            return False, "需要先登录"
+        if ui_has(nodes, *_NET_ERROR):
+            return False, "页面网络异常"
+        return False, "没读到「累计签到 N 天」"
+    today = time.localtime().tm_mday
+    if total >= today:
+        return True, "今日已签（累计 %d 天）" % total
+    target = "第%d天" % (total + 1)
+    label = ui_find(nodes, target, exact=True)
+    if label is None:
+        return False, "找不到「%s」格子" % target
+    box = ui_container(nodes, label) or label
+    adb_tap(cfg, *ui_center(box), idx=idx)
+    end = _boot_time.time() + 4
+    while _boot_time.time() < end:
+        time.sleep(0.4)
+    after = sign_page_total(ui_nodes(ui_dump(cfg, idx)))
+    if after is not None and after > total:
+        return True, "签到成功（累计 %d → %d 天）" % (total, after)
+    return True, "点了「%s」，累计仍 %s 天（可能今天已签）" % (target, after)
+
+
+def _flow_wait(cfg, needles, timeout, idx=None, probe_tap=None, probe=6):
+    """等界面上出现 needles 里的任意文字；返回 (nodes, 是否命中)
+
+    probe_tap：开屏广告/引导页没有文字节点，等到 probe 秒还没有目标就点
+    一下这个坐标（通常是「跳过」），再继续等。
+    """
+    end = _boot_time.time() + max(1, timeout)
+    start = _boot_time.time()
+    nodes = []
+    tapped = False
+    while _boot_time.time() < end:
+        nodes = ui_nodes(ui_dump(cfg, idx))
+        if ui_has(nodes, *needles):
+            return nodes, True
+        if probe_tap and not tapped and _boot_time.time() - start >= probe:
+            # 只在「屏幕上几乎没有文字」时才点跳过：那是开屏广告/纯图片引导页。
+            # 点之前**再抓一次**：广告可能刚好结束，这时 (652,55) 会点到搜索框。
+            fresh = ui_nodes(ui_dump(cfg, idx))
+            if ui_has(fresh, *needles):
+                return fresh, True
+            if len([n for n in fresh if (n["text"] or "").strip()]) < 4:
+                adb_tap(cfg, probe_tap[0], probe_tap[1], idx)
+                tapped = True
+        time.sleep(1.2)
+    return nodes, False
+
+
+def _run_flow(cfg, app, name, log, stop_flag, idx=None):
+    """按 app 里配的 flow 走一遍。返回 (ok, [备注...])"""
+    ok = True
+    notes = []
+    for st in app.get("flow", []):
+        if stop_flag and stop_flag():
+            return False, ["已取消"]
+        if "dismiss" in st:
+            nodes = ui_nodes(ui_dump(cfg, idx))
+            for t in st["dismiss"]:
+                nd = ui_find(nodes, t, exact=True)
+                if nd:
+                    adb_tap(cfg, *ui_center(nd), idx=idx)
+                    log("  %s：点掉「%s」提示" % (name, t))
+                    time.sleep(2)
+                    break
+            continue
+        if "wait_text" in st:
+            nodes, hit = _flow_wait(cfg, st["wait_text"], st.get("timeout", 15), idx,
+                                    st.get("probe_tap"), st.get("probe", 6))
+            if hit:
+                continue
+            if st.get("recover"):
+                # 兜底：可能被广告误点进了搜索 / 详情页，返回两次再等一轮
+                for _ in range(2):
+                    adb_back(cfg, idx)
+                    time.sleep(1.6)
+                nodes, hit = _flow_wait(cfg, st["wait_text"],
+                                        min(12, st.get("timeout", 15)), idx)
+                if hit:
+                    continue
+            if ui_has(nodes, *_NOT_LOGGED_IN):
+                return False, notes + ["需要先登录"]
+            if ui_has(nodes, *_CONSENT):
+                return False, notes + ["需要先手动同意隐私协议（只弹这一次）"]
+            if ui_has(nodes, *_NET_ERROR):
+                return False, notes + ["页面网络异常"]
+            return False, notes + ["没等到「%s」" % "/".join(st["wait_text"])]
+        if "tap_text" in st:
+            nodes = ui_nodes(ui_dump(cfg, idx))
+            nd = ui_find(nodes, *st["tap_text"])
+            if nd is None:
+                return False, notes + ["找不到「%s」" % "/".join(st["tap_text"])]
+            adb_tap(cfg, *ui_center(nd), idx=idx)
+            time.sleep(st.get("wait", 3))
+            continue
+        if "tap" in st:
+            x, y = st["tap"]
+            adb_tap(cfg, x, y, idx=idx)
+            time.sleep(st.get("wait", 3))
+            continue
+        if "back" in st:
+            adb_back(cfg, idx=idx)
+            time.sleep(st.get("wait", 2.5))
+            continue
+        if st.get("claim"):
+            sub_ok, detail = claim_current(cfg, log, idx)
+            notes.append(detail)
+            log("  %s：%s" % (name, detail))
+            if not sub_ok:
+                return False, notes
+            continue
+    return ok, notes
+
+
+def community_signin(cfg, log=None, stop_flag=None, step=None):
+    """在 FGO 那台实例里依次跑库街区 + 森空岛的每日签到。
+
+    返回 (ok, detail)。单点失败不影响另一个 app；失败原因写进日志。
+    """
+    m = cfg.get("community") or {}
+    if not m.get("enabled", True):
+        return True, "社区签到已关闭"
+    log = log or (lambda s: None)
+    idx = m.get("emulator_index", 1)
+    adb, serial = adb_serial(cfg, idx)
+    if not serial:
+        return False, "ADB 连不上实例 %s" % idx
+
+    def sleep(sec):
+        end = _boot_time.time() + max(0, float(sec))
+        while _boot_time.time() < end:
+            if stop_flag and stop_flag():
+                return
+            time.sleep(0.2)
+
+    done, failed, skipped = [], [], []
+    for app in m.get("apps", []):
+        name = app.get("name") or app.get("pkg", "?")
+        if stop_flag and stop_flag():
+            return False, "已取消"
+        if step:
+            step("community", "run", "签到 %s…" % name)
+        log("社区签到：启动 %s" % name)
+        pkg = (app.get("pkg") or "").strip()
+        act = (app.get("activity") or "").strip()
+        # 先杀掉再启动：不这么做的话，上一次停在签到页/搜索页的实例会被
+        # am start 直接顶到前台，流程从「版区」开始等就永远等不到。
+        adb_shell(cfg, "am", "force-stop", pkg, idx=idx, timeout=20)
+        sleep(1)
+
+        def _launch(use_activity=True):
+            if use_activity and act:
+                return adb_shell(cfg, "am", "start", "-n",
+                                 pkg + (act if act.startswith(".") else "." + act),
+                                 idx=idx, timeout=30)
+            return adb_shell(cfg, "monkey", "-p", pkg, "-c",
+                             "android.intent.category.LAUNCHER", "1",
+                             idx=idx, timeout=30)
+
+        # 冷启动偶尔会被系统吞掉（屏幕停在桌面）。按前台包名轮询，起来为止：
+        # 不查的话后面就会在桌面上干等 30 秒，然后报「没等到版区」，很误导。
+        _launch()
+        started = False
+        for attempt in range(3):
+            sleep(app.get("start_wait", 9) if attempt == 0 else 7)
+            if adb_focus_pkg(cfg, idx) == pkg:
+                started = True
+                break
+            log("  %s 没到前台（当前 %s），第 %d 次重拉"
+                % (name, adb_focus_pkg(cfg, idx) or "桌面", attempt + 1))
+            _launch(use_activity=(attempt % 2 == 0))
+        if not started:
+            log("  ⚠ %s 一直没到前台，下面按现有画面继续试" % name)
+
+        ok, notes = _run_flow(cfg, app, name, log, stop_flag, idx)
+        if not ok:
+            # 兜底：库街区把签到放在 H5 里，登录态一掉就走不通；
+            # 但首页右上角那个「连签 N 天」本身就能说明今天签过了。
+            nodes = ui_nodes(ui_dump(cfg, idx))
+            chip = ui_find(nodes, "连签")
+            if chip and chip["text"].strip():
+                log("  %s：首页显示「%s」，按今日已签处理"
+                    % (name, chip["text"].strip()))
+                notes.append(chip["text"].strip())
+                ok = True
+        if ok:
+            done.append(name)
+        elif app.get("soft"):
+            # soft：这个 app 依赖外部 H5 / 登录态，环境不对时不该把整趟判失败，
+            # 记一条清楚的原因让用户自己去补，另一边的签到照旧算完成。
+            skipped.append("%s（%s）" % (name, notes[0] if notes else "没走完"))
+            log("  ⚠ %s 这次跳过：%s" % (name, "；".join(notes) or "流程没走完"))
+        else:
+            failed.append(name)
+            log("  ✗ %s：%s" % (name, "；".join(notes) or "流程没走完"))
+        if step:
+            if ok:
+                step("community", "ok", "已签到")
+            elif app.get("soft"):
+                step("community", "idle", "跳过")
+            else:
+                step("community", "err", "签到异常")
+        adb_shell(cfg, "am", "force-stop", pkg, idx=idx, timeout=20)
+        sleep(1)
+
+    if failed:
+        detail = "社区签到没完成：%s" % "、".join(failed)
+        if skipped:
+            detail += "；跳过：%s" % "、".join(skipped)
+        log(detail)
+        return False, detail
+    detail = "社区签到完成：%s" % ("、".join(done) if done else "没有可领的签到")
+    if skipped:
+        detail += "；跳过：%s" % "、".join(skipped)
+    log(detail)
+    if step:
+        step("community", "ok" if not skipped else "ok", detail)
+    return True, detail
+
+
 def shutdown_instance(cfg, idx, log=None):
     """只关某一个 MuMu 实例（比如 FGO 那个），别的实例和四个程序都不动
 
@@ -3455,6 +4036,7 @@ class Runner:
         # 前者用来决定每轮结束时能关谁，后者防止后台监视重复关同一台。
         self._booted_vms = set()
         self._closed_vms = set()
+        self.pending_community = False   # 等 MaaFgo 跑完后才做的社区签到
 
     def cancel(self):
         if not self.stop_flag:
@@ -3944,6 +4526,8 @@ class Runner:
     # ---------- 启动编排：分轮 ----------
     def item_label(self, key):
         """给日志/状态栏用的人话名字"""
+        if key == "community":
+            return "社区签到"
         if key in ("maaend", "maa", "maafgo", "okww"):
             return {"maaend": "MaaEnd", "maa": "MAA",
                     "maafgo": "MaaFgo", "okww": "ok-ww"}[key]
@@ -3992,6 +4576,7 @@ class Runner:
             self.failed = False
             self.fail_reason = ""
             self._booted_vms, self._closed_vms = set(), set()
+            self.pending_community = False
             self.emit("busy", True)
             # 先收桌宠再启动任何东西：它盖住的右下角按钮，后面的每一步都要点
             hide_deskpets(self.cfg, self.log)
@@ -4245,7 +4830,7 @@ class Runner:
                 if (not inst.get("enabled", True) or key in hidden
                         or (only is not None and key not in only)):
                     self.step(key, "idle", "本次跳过")
-            for key in ("maaend", "maa", "maafgo", "okww"):
+            for key in ("maaend", "maa", "maafgo", "okww", "community"):
                 if (not cfg.get(key, {}).get("enabled", True) or key in hidden
                         or (only is not None and key not in only)):
                     self.step(key, "idle", "本次跳过")
@@ -4441,6 +5026,21 @@ class Runner:
                 # 记下来：MaaFgo 失败重跑时要按同样的端口/实例状态再拉一次
                 self._ports, self._left = ports, left
                 self.start_maafgo(ports, left)
+
+            # ---- 社区签到：MaaFgo 跑完后才做（同一台实例），交给后台监视触发 ----
+            # 只勾了社区签到、没勾 MaaFgo 时，这里直接跑；否则等 MaaFgo 完成标记。
+            if not self.stop_flag and want("community"):
+                if want("maafgo"):
+                    self.pending_community = True
+                    self.log("社区签到已排期：等 MaaFgo 跑完再用实例%d 领签到"
+                             % int((cfg.get("community") or {})
+                                   .get("emulator_index", 1)))
+                else:
+                    self.emit("status", "社区签到（库街区 + 森空岛）…")
+                    self.baseline["community"] = time.time()
+                    ok, detail = community_signin(
+                        cfg, self.log, lambda: self.stop_flag, self.step)
+                    self.done["community"] = ok
 
             # ---- ok-ww（鸣潮）：PC 前台独占，排在最后 ----
             if not self.stop_flag and want("okww"):
@@ -4791,9 +5391,10 @@ class Runner:
             return False
         want_emu = bool(self.cfg.get("shutdown_emulator_when_done", True))
         want_game = bool(self.cfg.get("okww", {}).get("close_game_when_done", True))
-        if not want_emu and not want_game:
+        need_community = bool(getattr(self, "pending_community", False))
+        if not want_emu and not want_game and not need_community:
             self.log("后台监视已关闭（config.json 里 shutdown_emulator_when_done / "
-                     "okww.close_game_when_done 都是 false）")
+                     "okww.close_game_when_done 都是 false，且没有社区签到排期）")
             return False
         self.monitor_on = True
         threading.Thread(target=self.monitor_loop, daemon=True).start()
@@ -4832,6 +5433,11 @@ class Runner:
         max_hours = float(cfg.get("monitor_max_hours", 10))
         want_emu = bool(cfg.get("shutdown_emulator_when_done", True))
         want_game = bool(cfg.get("okww", {}).get("close_game_when_done", True))
+        # v8：每个任务各自的关实例开关（MaaFgo 默认不关，签到要接着用）
+        after = cfg.get("shutdown_after") or {}
+
+        def close_after(key):
+            return bool(after.get(key, True))
 
         # 只有"这次启动过"的程序才参与判定：跳过启动的（已在运行）没有基线，
         # 硬看日志会把上一轮的完成标记当成本轮结果
@@ -4880,7 +5486,7 @@ class Runner:
                     self.log("✓ MAA 任务已完成（%s）" % time.strftime(
                         "%H:%M:%S", time.localtime(ts)))
                     self.step("maa", "ok", "任务已完成")
-                    if want_emu:
+                    if want_emu and close_after("maa"):
                         self.release_instance("maa", inst_of.get("maa"), "MAA")
 
             # ② MaaFgo：MXU 的任务链会分段跑（实测 17:39:02 / 17:39:27 / 17:41:50
@@ -4899,19 +5505,37 @@ class Runner:
                              % (time.strftime("%H:%M:%S", time.localtime(ts)),
                                 int(quiet)))
                     self.step("maafgo", "ok", "任务已完成")
-                    if want_emu:
+                    # MaaFgo 跑完：先做社区签到（要用这台实例），再按各自的开关关
+                    if getattr(self, "pending_community", False):
+                        self.pending_community = False
+                        self.emit("status", "社区签到（库街区 + 森空岛）…")
+                        self.baseline["community"] = time.time()
+                        ok, detail = community_signin(
+                            cfg, self.log, lambda: self.stop_flag, self.step)
+                        self.done["community"] = ok
+                        if close_after("community"):
+                            self.release_instance(
+                                "community",
+                                int((cfg.get("community") or {})
+                                    .get("emulator_index", 1)), "社区签到")
+                    if want_emu and close_after("maafgo"):
                         self.release_instance("maafgo", inst_of.get("maafgo"), "MaaFgo")
 
             # 兜底：所有程序都完事了，还有实例在跑就一起关掉
             # （比如某个程序没勾选，它那个实例就没人负责）
-            if not emu_closed and need_maa and all(self.done.get(k) for k in need_maa):
-                if any(instance_running(cfg, i) for i in started_insts):
-                    self.emit("status", "任务完成，正在关闭剩余模拟器…")
-                    self.shutdown_emulators_for_monitor()
-                for inst in cfg.get("instances", []):
-                    self.step("vm%d" % int(inst["index"]), "idle", "已关闭")
+            # v8：只有"至少一个任务设了跑完关实例"时才这么做，全关掉就留着
+            any_close = any(close_after(k) for k in ("maa", "maafgo", "community"))
+            if (not emu_closed and need_maa
+                    and all(self.done.get(k) for k in need_maa)
+                    and not getattr(self, "pending_community", False)):
+                if want_emu and any_close:
+                    if any(instance_running(cfg, i) for i in started_insts):
+                        self.emit("status", "任务完成，正在关闭剩余模拟器…")
+                        self.shutdown_emulators_for_monitor()
+                    for inst in cfg.get("instances", []):
+                        self.step("vm%d" % int(inst["index"]), "idle", "已关闭")
+                    self.emit("status", "就绪（模拟器已关闭）")
                 emu_closed = True
-                self.emit("status", "就绪（模拟器已关闭）")
 
             # ③ ok-ww
             if not game_closed and not self.done.get("okww") and need_game:
@@ -5395,7 +6019,7 @@ DT_LEFT, DT_CENTER, DT_RIGHT = 0x0000, 0x0001, 0x0002
 DT_VCENTER, DT_SINGLELINE = 0x0004, 0x0020
 DT_WORDBREAK, DT_END_ELLIPSIS, DT_NOPREFIX = 0x0010, 0x00008000, 0x00000800
 
-STEP_KEYS = ["maaend", "vm0", "vm1", "maa", "maafgo", "okww"]
+STEP_KEYS = ["maaend", "vm0", "vm1", "maa", "maafgo", "okww", "community"]
 
 
 class App(VisualShell):
@@ -5465,6 +6089,7 @@ class App(VisualShell):
         self.maafgo_on = bool(self.cfg.get("maafgo", {}).get("enabled", True))
         self.okww_on = bool(self.cfg.get("okww", {}).get("enabled", True))
         self.maaend_on = bool(self.cfg.get("maaend", {}).get("enabled", False))
+        self.community_on = bool(self.cfg.get("community", {}).get("enabled", True))
         self.page = "main"          # main | settings | custom | night | about
         self.sub_page = False       # 是否处于子页面（子页面只有「返回」可点）
         # 页面栈：记录从哪儿来，返回时按栈回退
@@ -6437,6 +7062,9 @@ class App(VisualShell):
         if w.get("enabled", True):
             t = (w.get("task") or "").strip()
             parts.append("ok-ww " + (dict(self.OKWW_TASKS).get(t, t) if t else "不自启"))
+        cm = c.get("community", {}) or {}
+        if cm.get("enabled", True):
+            parts.append("社区签到")
         return "、".join(parts) or "（没有启用的项目）"
 
     def task_rows(self):
@@ -6745,8 +7373,28 @@ class App(VisualShell):
             "chip": u_chip,
         })
 
+        # v8：每个任务跑完要不要关它用的 MuMu 实例（全局总闸仍是最上面那项）
+        after = cfg.get("shutdown_after") or {}
+        out.append({"key": "sec:emu_after", "h": 22,
+                    "title": "④ 跑完关实例（每项独立）",
+                    "sub": "全局总闸关闭时，这里全都不生效 · MaaFgo 默认不关，社区签到还要用这台实例"})
+        for key, title, sub in (
+            ("maa", "MAA 跑完关实例", "明日方舟任务完成后关掉实例0"),
+            ("maafgo", "MaaFgo 跑完关实例", "FGO 任务完成后关掉实例1（默认关，方便社区签到接着用）"),
+            ("community", "社区签到跑完关实例", "库街区 + 森空岛签到完成后关掉实例1"),
+        ):
+            on = bool(after.get(key, True))
+            out.append({
+                "key": "emu_after_%s" % key,
+                "icon": "ui_sliders",
+                "h": 42,
+                "title": title,
+                "sub": sub,
+                "chip": "跑完关闭" if on else "留着不动",
+            })
+
         out.extend([
-            {"key": "sec:appearance", "h": 22, "title": "④ 界面与动效", "sub": ""},
+            {"key": "sec:appearance", "h": 22, "title": "⑤ 界面与动效", "sub": ""},
             {"key": "ui_material", "icon": "ui_sparkle", "title": "窗口背景材质",
              "sub": "Mica / Tabbed（Mica Alt）/ 亚克力 / 实色 · 不支持时自动回退",
              "chip": self.material_name()},
@@ -6814,6 +7462,17 @@ class App(VisualShell):
                 "icon": "okww",
                 "title": "ok-ww · 鸣潮",
                 "sub": self._okww_sub(),
+            })
+        if "community" not in hid:
+            cm = self.cfg.get("community", {}) or {}
+            apps = "、".join(a.get("name", "?") for a in cm.get("apps", []))
+            out.append({
+                "key": "community",
+                "icon": "community",
+                "title": "社区签到 · 库街区/森空岛",
+                "sub": ("实例%d · %s 每日签到"
+                        % (int(cm.get("emulator_index", 1)), apps)) if apps
+                       else "模拟器内每日签到",
             })
         # 用户自己加的（没适配：只打开，不自动跑）
         for it in self.cfg.get("custom_items", []) or []:
@@ -6898,7 +7557,8 @@ class App(VisualShell):
         for label, key, ico in (("MaaEnd · 终末地", "maaend", "maaend"),
                                 ("MAA · 明日方舟", "maa", "maa"),
                                 ("MaaFgo · FGO", "maafgo", "maafgo"),
-                                ("ok-ww · 鸣潮", "okww", "okww")):
+                                ("ok-ww · 鸣潮", "okww", "okww"),
+                                ("社区签到 · 库街区/森空岛", "community", "community")):
             out.append(self._manage_row(label, key, key in hid, icon=ico))
         for inst in self.cfg.get("instances", []):
             idx = int(inst["index"])
@@ -6938,7 +7598,8 @@ class App(VisualShell):
 
     # ---------- 《今晚的手游日常》 ----------
     NIGHT_SCRIPTS = (("maa", "MAA · 明日方舟"), ("maafgo", "MaaFgo · FGO"),
-                     ("maaend", "MaaEnd · 终末地"), ("okww", "ok-ww · 鸣潮"))
+                     ("maaend", "MaaEnd · 终末地"), ("okww", "ok-ww · 鸣潮"),
+                     ("community", "社区签到 · 库街区/森空岛"))
 
     def night_items(self):
         """用户勾定的《今晚的手游日常》项目键（不含自动带上的实例）"""
@@ -7515,6 +8176,8 @@ class App(VisualShell):
             checked = self.maaend_on
         elif key == "okww":
             checked = self.okww_on
+        elif key == "community":
+            checked = self.community_on
         else:
             checked = self.maafgo_on
 
@@ -7772,6 +8435,7 @@ class App(VisualShell):
         self.cfg["maa"]["enabled"] = self.maa_on
         self.cfg["maafgo"]["enabled"] = self.maafgo_on
         self.cfg["okww"]["enabled"] = self.okww_on
+        self.cfg["community"]["enabled"] = self.community_on
         for it in self.cfg.get("custom_items", []) or []:
             cid = it.get("id")
             if cid in self.chk_custom:
@@ -7797,7 +8461,8 @@ class App(VisualShell):
                 picked.append("实例%d" % i)
         for key, on, label in (("maa", self.maa_on, "MAA"),
                                ("maafgo", self.maafgo_on, "MaaFgo"),
-                               ("okww", self.okww_on, "ok-ww")):
+                               ("okww", self.okww_on, "ok-ww"),
+                               ("community", self.community_on, "社区签到")):
             if key in hid:
                 continue
             total += 1
@@ -7853,7 +8518,8 @@ class App(VisualShell):
                     break
             return True
         attr = {"maaend": "maaend_on", "maa": "maa_on",
-                "maafgo": "maafgo_on", "okww": "okww_on"}.get(key)
+                "maafgo": "maafgo_on", "okww": "okww_on",
+                "community": "community_on"}.get(key)
         if not attr:
             return False
         setattr(self, attr, on)
@@ -7980,8 +8646,8 @@ class App(VisualShell):
         return len(self.visible_items())
 
     def _hidden_count(self):
-        """被隐藏掉、因而不会参与全选的项数（内置 4 项 + 实例 + 自定义）"""
-        total = (4 + len(self.cfg.get("instances") or [])
+        """被隐藏掉、因而不会参与全选的项数（内置 5 项 + 实例 + 自定义）"""
+        total = (5 + len(self.cfg.get("instances") or [])
                  + len(self.cfg.get("custom_items") or []))
         return max(0, total - len(self.visible_items()))
 
@@ -8025,6 +8691,9 @@ class App(VisualShell):
         elif k == "okww":
             self.okww_on = not self.okww_on
             self.cfg["okww"]["enabled"] = self.okww_on
+        elif k == "community":
+            self.community_on = not self.community_on
+            self.cfg["community"]["enabled"] = self.community_on
         elif k.startswith("custom:"):
             cid = k[7:]
             self.chk_custom[cid] = not self.chk_custom.get(cid, True)
@@ -8144,7 +8813,8 @@ class App(VisualShell):
         for k, label in (("maaend", "MaaEnd · 终末地"),
                          ("maa", "MAA · 明日方舟"),
                          ("maafgo", "MaaFgo · FGO"),
-                         ("okww", "ok-ww · 鸣潮")):
+                         ("okww", "ok-ww · 鸣潮"),
+                         ("community", "社区签到 · 库街区+森空岛")):
             if k == key:
                 return label
         if key.startswith("vm"):
@@ -8459,6 +9129,19 @@ class App(VisualShell):
             save_config(self.cfg)
             on = block["close_launcher_when_done"]
             msg = "跑完终末地：%s" % ("顺手关掉鹰角启动器" if on else "留着不动")
+            self.ui_log(msg)
+            self.status = msg
+            user32.InvalidateRect(self.hwnd, None, False)
+            return
+        if kind.startswith("emu_after_"):
+            key = kind[len("emu_after_"):]
+            after = self.cfg.setdefault("shutdown_after", {})
+            on = not bool(after.get(key, True))
+            after[key] = on
+            save_config(self.cfg)
+            label = {"maa": "MAA", "maafgo": "MaaFgo",
+                     "community": "社区签到"}.get(key, key)
+            msg = "%s 跑完：%s" % (label, "关实例" if on else "留着实例")
             self.ui_log(msg)
             self.status = msg
             user32.InvalidateRect(self.hwnd, None, False)

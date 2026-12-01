@@ -73,6 +73,31 @@ def make_cfg_icon(size=SIZE):
     return im.resize((size, size), Image.LANCZOS)
 
 
+def make_community_icon(size=SIZE):
+    """「社区签到」= 库街区（左，青）+ 森空岛（右，黄绿）双拼。
+
+    两张源图是从 MuMu 桌面图标裁下来的 80x80（见 _icon_src/），
+    左右各取半幅、中间压一条深色分隔线，外圈白色高光 + 圆角遮罩。
+    """
+    left = Image.open(os.path.join(TMP, "kjq_app.png")).convert("RGBA") \
+        .resize((size, size), Image.LANCZOS)
+    right = Image.open(os.path.join(TMP, "skland_app.png")).convert("RGBA") \
+        .resize((size, size), Image.LANCZOS)
+    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    half = size // 2
+    im.paste(left.crop((0, 0, half, size)), (0, 0))
+    im.paste(right.crop((half, 0, size, size)), (half, 0))
+    d = ImageDraw.Draw(im)
+    d.line([(half, 6), (half, size - 6)], fill=(18, 26, 30, 210), width=3)
+    d.rounded_rectangle([1, 1, size - 2, size - 2], radius=int(size * 0.24),
+                        outline=(255, 255, 255, 90), width=2)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, size - 1, size - 1], radius=int(size * 0.24), fill=255)
+    im.putalpha(mask)
+    return im
+
+
 def main():
     jobs = [
         ("arknights.png", "arknights"),   # 实例 0 · 明日方舟
@@ -86,6 +111,12 @@ def main():
         save_ico(round_square(Image.open(p)), name)
 
     save_ico(make_cfg_icon(), "cfg")
+
+    # v2.21.0：社区签到（库街区 + 森空岛）
+    try:
+        save_ico(make_community_icon(), "community")
+    except Exception as e:
+        print("community icon skipped:", e)
 
 
 if __name__ == "__main__":

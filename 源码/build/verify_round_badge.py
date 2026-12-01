@@ -72,18 +72,20 @@ try:
     # 故意把轮次和原始顺序错开：原始顺序 maaend, vm0, vm1, maa, maafgo, okww
     ui.cfg['pipeline'] = {"enabled": True,
                           "assign": {"maaend": 3, "vm0": 1, "vm1": 1,
-                                     "maa": 1, "maafgo": 1, "okww": 2},
-                          "order": ["maaend", "vm0", "vm1", "maa", "maafgo", "okww"]}
+                                     "maa": 1, "maafgo": 1, "okww": 2,
+                                     "community": 2},
+                          "order": ["maaend", "vm0", "vm1", "maa", "maafgo",
+                                    "okww", "community"]}
     rows = ui.main_rows()
     keys = [it['key'] for it in rows]
-    rounds = [ui.round_assign()[k] for k in keys]
+    rounds = [ui.round_assign().get(k, 0) for k in keys]
     check("按轮次升序排（轮号序列非递减）",
           rounds == sorted(rounds), str(list(zip(keys, rounds))))
     check("第 1 轮排在最前，第 3 轮排最后",
           rounds[0] == 1 and rounds[-1] == 3, str(rounds))
 
     # 同一轮内部按名称
-    first = [it['title'] for it in rows if ui.round_assign()[it['key']] == 1]
+    first = [it['title'] for it in rows if ui.round_assign().get(it['key'], 0) == 1]
     check("同一轮内按名称排序", first == sorted(first), str(first))
 
     # ---- 3. 没排轮次的项目沉底 ---------------------------------------------
