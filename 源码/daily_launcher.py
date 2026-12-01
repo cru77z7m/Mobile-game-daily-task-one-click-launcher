@@ -39,7 +39,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.20.5"
+APP_VERSION = "v2.20.6"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -2807,8 +2807,15 @@ def close_hypergryph_launcher(cfg, log=None, wait=8):
     冷启动渲染慢正是 2026-11-09 07:54 那次预任务失败的原因（08:47 重跑，
     窗口已存在，49 秒就成功）。
 
-    只发 WM_CLOSE 让它自己退，不强杀 —— 启动器可能正在下载/更新，硬杀容易
-    留下半死的进程，下次启动更麻烦。关不掉就写一条日志让用户手动关。
+    正常情况只发 WM_CLOSE 让它自己退，不强杀 —— 启动器可能正在下载/更新。
+
+    但有一种残留必须兜底：窗口已经不在（最小化到托盘 / 被关掉但进程没退），
+    `Games.exe` 还活着。这时 LaunchGamePC 启动 Launcher.exe（4.3MB 外壳）后，
+    单实例请求会被转发给这个残留进程，可它不创建主窗口 —— MaaEnd 按
+    `^鹰角启动器$` 死等 5 分钟然后报 `launcher window not found`
+    （2026-12-01 实测：10:05 / 10:47 两次都卡满 300 秒，11:47 窗口终于出现后
+    33 秒就成功）。所以「跑完关闭」模式下，有进程无窗口就直接结束进程；
+    选「留着不动」则一个都不碰。
     """
     m = cfg.get("maaend", {})
     if not bool(m.get("close_launcher_when_done", True)):
@@ -2820,8 +2827,35 @@ def close_hypergryph_launcher(cfg, log=None, wait=8):
     def alive():
         return find_windows_by(title_regex=pat, min_w=400, min_h=300)
 
+    def residue_pids():
+        # Launcher.exe 是外壳，Games.exe 才是真身（17.2MB / Qt5158QWindowIcon）。
+        # 两者都列上，避免只关外壳留下真身。
+        pids = []
+        for name in ("Games.exe", "Launcher.exe"):
+            pids += proc_pids(name)
+        return sorted(set(pids))
+
     wins = alive()
     if not wins:
+        pids = residue_pids()
+        if not pids:
+            return 0
+        if log:
+            log("鹰角启动器没有可见窗口，但进程还在（pid %s）："
+                "这种残留会让下次 LaunchGamePC 找不到窗口、卡满 5 分钟，"
+                "按「跑完关闭」直接结束它"
+                % ", ".join(str(x) for x in pids))
+        kill_pids(pids, log)
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            if not residue_pids():
+                if log:
+                    log("✓ 鹰角启动器残留进程已清掉，下次预任务是干净冷启动")
+                return len(pids)
+            time.sleep(0.5)
+        if log:
+            log("⚠ 鹰角启动器残留进程没退干净（等了 %d 秒），"
+                "下次 LaunchGamePC 可能仍会超时" % wait)
         return 0
     for h, t, c in wins:
         user32.PostMessageW(h, WM_CLOSE, 0, 0)
@@ -2836,8 +2870,8 @@ def close_hypergryph_launcher(cfg, log=None, wait=8):
             return len(wins)
         time.sleep(0.5)
     if log:
-        log("⚠ 鹰角启动器没自己退出（等了 %d 秒），不强杀，"
-            "需要的话手动关掉它的窗口" % wait)
+        log("⚠ 鹰角启动器窗口收到了关闭消息但没退出（等了 %d 秒）。"
+            "窗口还在，这次不动进程；下次收尾会再试" % wait)
     return 0
 
 

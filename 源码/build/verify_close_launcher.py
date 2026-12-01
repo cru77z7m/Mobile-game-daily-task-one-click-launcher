@@ -146,7 +146,7 @@ check("标题用了精确正则",
 n, stub, posted, killed, logs = run_close(base, [WIN], wait=0)
 check("关不掉：返回 0", n == 0)
 check("关不掉：不强杀进程", killed == [], str(killed))
-check("关不掉：写了明确警告", any("不强杀" in x or "手动关掉" in x for x in logs),
+check("关不掉：写了明确警告", any("没退出" in x or "下次收尾" in x for x in logs),
       str(logs)[:110])
 
 check("函数文档写明不能放进重跑清场",

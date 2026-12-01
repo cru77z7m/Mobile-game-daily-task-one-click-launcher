@@ -56,7 +56,7 @@ def line_of(fn, name):
 
 
 # -- 1. 版本 / 按钮 ----------------------------------------------------------
-check('版本号升到 v2.20.5', a.APP_VERSION == 'v2.20.5', a.APP_VERSION)
+check('版本号升到 v2.20.6', a.APP_VERSION == 'v2.20.6', a.APP_VERSION)
 check('按钮文案是「关闭模拟器和脚本」', "'关闭模拟器和脚本'" in ui)
 check('旧的「关闭模拟器」文案已移除', "'关闭模拟器'" not in ui)
 check('主界面按钮已加宽到 195',

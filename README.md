@@ -797,7 +797,7 @@ MAA / MaaFgo / ok-ww 看日志完成标记）**才开下一轮**；最后一轮�
 | `mumu_main_window` | 主窗口怎么处理：`hide` 收起 / `minimize` 最小化 / `keep` 不动 | hide |
 | `shutdown_emulator_when_done` | 任务完成后关模拟器 | true |
 | `okww.close_game_when_done` | ok-ww 完成后关鸣潮 | true |
-| `maaend.close_launcher_when_done` | 终末地这一趟跑完后，顺手关掉鹰角启动器（它首页的循环视频会占着显示电源请求，不关的话显示器不会自动息屏） | true |
+| `maaend.close_launcher_when_done` | 终末地这一趟跑完后，顺手关掉鹰角启动器（它首页的循环视频会占着显示电源请求，不关的话显示器不会自动息屏）。v2.20.6 起还会兜底：窗口已经不在但 `Games.exe` / `Launcher.exe` 进程还残留时，直接结束进程 —— 否则下次 MaaEnd 启动游戏会卡满 5 分钟报 `launcher window not found`。设 false 则窗口和进程都一个不碰 | true |
 | `maaend.launcher_window_title` | 鹰角启动器主窗口标题，用于精确匹配 | 鹰角启动器 |
 | `monitor_poll` | 后台监视多少秒查一次日志 | 20 |
 | `monitor_max_hours` | 最多监视多久 | 10 |
@@ -966,6 +966,7 @@ README.md              本文件
 
 | 版本 | 主要变化 |
 |---|---|
+| v2.20.6 | **修掉鹰角启动器进程残留导致 MaaEnd 预任务卡满 5 分钟的问题**：`Games.exe`（启动器真身）可能只留后台进程、没有可见窗口，此时 `LaunchGamePC` 启动 `Launcher.exe`（外壳）会被单实例逻辑转发给这个残留进程，窗口没被创建 —— MaaEnd 按 `^鹰角启动器$` 死等 300 秒报 `launcher window not found`（2026-12-01 实测 10:05 / 10:47 两次超时，11:47 窗口出现后 33 秒成功）。现在 `close_hypergryph_launcher()` 加了兜底：窗口找不到但 `Games.exe` / `Launcher.exe` 还在时，按 `maaend.close_launcher_when_done` 直接结束进程，下次预任务就是干净冷启动；用户选「留着不动」则一个进程都不碰。窗口正常可见时仍只发 `WM_CLOSE`。新增 `verify_launcher_residue.py`（20 项） |
 | v2.20.5 | **「关闭模拟器」改成「关闭模拟器和脚本」，并根治夜间启动不重跑任务的问题**：MAA / MaaFgo / MaaEnd 是单实例 GUI、ok-ww 有单实例互斥量，任务跑完后进程还留在前台，再带 `--autostart` 起一次只会被「已在运行，跳过」吞掉 —— 点「夜间启动」看着在跑，其实只是把旧窗口摆到前台。现在「一键启动 / 夜间启动」在启动任何项目前先清一遍这四个脚本的残留进程（ok-ww 按窗口标题反查 pid，不误杀别的 `pythonw.exe`），右下角按钮也无条件关掉模拟器 + 四个脚本（游戏、鹰角启动器、桌宠不碰）；老字段 `close_tools_with_emulator` 不再改变按钮语义。新增 `Runner.close_scripts()` / `okww_pids()` 和 `verify_close_scripts.py`（24 项） |
 | v2.20.4 | **分轮模式下每轮用完的模拟器立刻释放**：以前关模拟器只挂在后台监视里，而监视要等**所有轮次都启动完**才开始，于是 MaaEnd 在最后一轮独占跑一两个小时时，前面轮次用完的两个实例还开着跟它抢 CPU / 内存（2026-11-18 实测：09:36 已经进第 3 轮终末地，11:28 才在监视里关实例，中间终末地全程很卡）。现在每轮跑完就按「后面几轮还需要哪几台」决定去留 —— 后续有 `vmN` / `MAA` / `MaaFgo` 就留着，都不需要就当场关；关掉的记进 `_closed_vms`，后台监视看到会跳过、不重复关；`shutdown_emulator_when_done=false` 时照旧全都不动。新增 `Runner.release_round_instances()` 和 `verify_round_release.py`（23 项） |
 | v2.20.3 | **双击改成「只打开程序、不跑任务」**：以前双击是 `run_only` 白名单 + 绕过分轮走一趟完整任务链，和「多选 + 一键启动」功能重复。现在双击**完全脱离启动器** —— 只 `spawn` 对应 exe 且**不带任何参数**（没有 `--autostart` / `--instance` / `-t DailyTask`），不自检、不编排、不等完成、不开后台监视、不关游戏/模拟器/鹰角启动器、不收桌宠、不改勾选和 `config.json`、连 `busy` 都不拦。MuMu 实例只拉起模拟器（不打开应用、不等就绪），自定义项把填的游戏和脚本两个路径都打开；程序已在运行则只提示、不重复打开。想「只跑某一项」请用多选 + 一键启动。新增 `plain_launch_targets()` / `plain_launch()`，旧 `Runner.single` / `App.single_run` 机制已删除。界面 tips 改成「双击图标 · 只打开程序」 |
