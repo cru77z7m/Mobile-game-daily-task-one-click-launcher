@@ -40,7 +40,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.21.1"
+APP_VERSION = "v2.21.2"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -5237,11 +5237,22 @@ class Runner:
             else:
                 self.step("maafgo", "run", "打开游戏…")
                 mgr = mumu_manager(self.cfg.get("mumu_root", ""))
-                self.log("实例%d 里没看到 %s，用 MuMu 打开游戏" % (idx, pkg))
-                rc, out = run_hidden(
-                    [mgr, "control", "-v", str(idx), "app", "launch", "-pkg", pkg], 90)
-                if rc != 0:
-                    self.log("  打开游戏返回异常：%s" % (out or "").strip()[:120])
+                self.log("实例%d 里没看到 %s，打开游戏" % (idx, pkg))
+                # 先用 adb 的 monkey 拉：MuMuManager 的 app launch 在有些版本上
+                # 返回 {"errcode": 0} 却什么都不做（2026-12-02 实测：它报成功，
+                # 前台还停在桌面，结果流程死等「游戏启动」到超时）。
+                _adb = detect_adb(self.cfg.get("mumu_root", ""))
+                if port and _adb:
+                    run_hidden([_adb, "-s", "127.0.0.1:%d" % port, "shell",
+                                "monkey", "-p", pkg, "-c",
+                                "android.intent.category.LAUNCHER", "1"], 40)
+                    time.sleep(3)
+                if not self.emu_game_pid(idx, pkg, port):
+                    # 兜底再让 MuMu 自己开一次（有的机型 monkey 会被拦）
+                    rc, out = run_hidden(
+                        [mgr, "control", "-v", str(idx), "app", "launch", "-pkg", pkg], 90)
+                    if rc != 0:
+                        self.log("  打开游戏返回异常：%s" % (out or "").strip()[:120])
 
         # 2) 等游戏进程真起来
         if pkg:
