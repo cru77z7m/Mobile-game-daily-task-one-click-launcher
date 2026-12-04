@@ -43,6 +43,7 @@ orig = {
     'shutdown_instance': a.shutdown_instance,
     'hide_deskpets': a.hide_deskpets,
     'restore_deskpets': a.restore_deskpets,
+    'community_signin': a.community_signin,
 }
 
 running = {0, 1}
@@ -209,8 +210,104 @@ try:
     check("这一轮没等到完成（失败/取消）就不释放实例",
           'release' not in seq2, str(seq2))
 
-    # ---- 11. 静态接线 -------------------------------------------------------
+    # ---- 11. 社区签到：2026-12-04 故障专项 ----------------------------------
+    # 当时第 1 轮（含 vm0/vm1/MAA/MaaFgo/community）09:58 收尾，判据只算
+    # vmN/maa/maafgo，把实例 1 关了；签到 11:15 才被后台监视触发，ADB 已断，
+    # 库街区/森空岛全停在「没到前台（当前 桌面）」。
+
+    # 11a. 排期还挂着 → 必须保住社区签到那台实例
+    reset()
+    r = make_runner()
+    r._booted_vms = {0, 1}
+    r.pending_community = True
+    n = r.release_round_instances(
+        [{'vm0', 'vm1', 'maa', 'maafgo', 'community'}, {'maaend', 'okww'}], 1)
+    check("排期还挂着社区签到 → 实例 1 不关，只关 0",
+          n == 1 and closed == [0], '%s / %s' % (n, closed))
+
+    # 11b. 后续轮次还有 community → 同样要留
+    reset()
+    r = make_runner()
+    r._booted_vms = {0, 1}
+    n = r.release_round_instances([{'vm0', 'vm1', 'maafgo'}, {'community'}], 1)
+    check("后续轮次还有 community → 保留实例 1",
+          n == 1 and closed == [0], '%s / %s' % (n, closed))
+
+    # 11c. 签完且用户勾了「签完关实例」→ 照常关
+    reset()
+    r = make_runner()
+    r._booted_vms = {0, 1}
+    r.done['community'] = True
+    r.pending_community = False
+    cfg3 = copy.deepcopy(CFG)
+    cfg3['shutdown_after']['community'] = True
+    r.cfg = cfg3
+    n = r.release_round_instances(
+        [{'vm0', 'vm1', 'maafgo', 'community'}, {'maaend', 'okww'}], 1)
+    check("签到已跑完且勾了签完关实例 → 两台都关",
+          n == 2 and sorted(closed) == [0, 1], '%s / %s' % (n, closed))
+
+    # 11d. 签完但用户没勾「签完关实例」→ 实例要留着
+    reset()
+    r = make_runner()
+    r._booted_vms = {0, 1}
+    r.done['community'] = True
+    cfg4 = copy.deepcopy(CFG)
+    cfg4['shutdown_after']['community'] = False
+    r.cfg = cfg4
+    n = r.release_round_instances(
+        [{'vm0', 'vm1', 'maafgo', 'community'}, {'maaend', 'okww'}], 1)
+    check("未勾签完关实例 → 实例 1 保留",
+          n == 1 and closed == [0], '%s / %s' % (n, closed))
+
+    # 11e. flush：MaaFgo 已完成、实例还在 → 当场签到，不丢给后台监视
+    reset()
+    calls = []
+    a.community_signin = lambda cfg, log=None, stop=None, step=None: (
+        calls.append('sign') or (True, '已签到'))
+    r = make_runner()
+    r.pending_community = True
+    r.done['maafgo'] = True
+    r.baseline = {'maafgo': 1.0}
+    ok = r.flush_pending_community({'vm0', 'vm1', 'maa', 'maafgo', 'community'})
+    check("MaaFgo 已完成 → 当轮就把社区签到做掉",
+          ok is True and calls == ['sign'] and r.pending_community is False,
+          '%s / %s / %s' % (ok, calls, r.pending_community))
+    check("签完按开关释放实例 1",
+          closed == [1] and r._closed_vms == {1}, '%s / %s' % (closed, r._closed_vms))
+
+    # 11f. flush：MaaFgo 还没跑完 → 绝不能抢跑
+    reset()
+    calls = []
+    r = make_runner()
+    r.pending_community = True
+    r.done['maafgo'] = False
+    ok = r.flush_pending_community({'maafgo', 'community'})
+    check("MaaFgo 没完成 → 不抢跑，排期保留",
+          ok is False and calls == [] and r.pending_community is True,
+          '%s / %s / %s' % (ok, calls, r.pending_community))
+
+    # 11g. flush：实例已经没了 → 不空跑，排期留着
+    reset(vms=(0,))
+    calls = []
+    r = make_runner()
+    r.pending_community = True
+    r.done['maafgo'] = True
+    ok = r.flush_pending_community({'maafgo', 'community'})
+    check("实例不在跑 → 不尝试签到，排期保留",
+          ok is False and calls == [] and r.pending_community is True,
+          '%s / %s / %s' % (ok, calls, r.pending_community))
+
+    # 11h. flush：没有排期时是纯空操作
+    reset()
+    r = make_runner()
+    ok = r.flush_pending_community({'maafgo'})
+    check("没有排期 → flush 不动任何东西", ok is False and closed == [], str(closed))
+
+    # ---- 12. 静态接线 -------------------------------------------------------
     src_run = inspect.getsource(a.Runner.run)
+    check("run() 里 flush 在 release 之前（先签再关实例）",
+          src_run.index('flush_pending_community') < src_run.index('release_round_instances'))
     check("run() 里每轮结束调用 release_round_instances",
           'self.release_round_instances(rounds, i)' in src_run)
     check("调用在 _wait_round_done 之后",
@@ -226,6 +323,7 @@ finally:
     a.shutdown_instance = orig['shutdown_instance']
     a.hide_deskpets = orig['hide_deskpets']
     a.restore_deskpets = orig['restore_deskpets']
+    a.community_signin = orig['community_signin']
 
 print("\n%d 项检查，%d 项失败" % (CHECKS, len(FAILED)))
 if FAILED:

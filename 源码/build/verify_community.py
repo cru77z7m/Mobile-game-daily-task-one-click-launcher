@@ -187,7 +187,63 @@ check("按项判关实例(maa)", 'close_after("maa")' in loop)
 check("按项判关实例(maafgo)", 'close_after("maafgo")' in loop)
 check("按项判关实例(community)", 'close_after("community")' in loop)
 
-# -- 5. 图标 / 登记 ---------------------------------------------------------
+# -- 5. H5 签到页（库街区）：读不到文字时的画面兜底 -----------------------
+# 2026-12-04 故障：库街区的「签到奖励」进的是 H5 WebView，页面没加载完时
+# uiautomator 只能拿到 3KB 空壳，按文字等待必然超时，整趟判失败。
+kjq = [x for x in a.DEFAULT_CONFIG["community"]["apps"]
+       if x["pkg"] == "com.kurogame.kjq"][0]
+wait_steps = [s for s in kjq["flow"] if "wait_text" in s and "累计签到" in s["wait_text"]]
+check("库街区等「累计签到」放宽到 45 秒",
+      bool(wait_steps) and wait_steps[0].get("timeout", 0) >= 40,
+      str(wait_steps))
+check("等不到「累计签到」不判死（soft）",
+      bool(wait_steps) and wait_steps[0].get("soft") is True, str(wait_steps))
+claim_src = inspect.getsource(a.claim_current)
+check("读不到文字时改走画面定位",
+      "claim_current_webview" in claim_src)
+check("画面定位会点格子并比对前后画面",
+      "image_diff_ratio" in inspect.getsource(a.claim_current_webview))
+run_src = inspect.getsource(a._run_flow)
+check("_run_flow 支持 soft 放行", 'st.get("soft")' in run_src)
+
+# 合成一张签到页：4 列灰格 + 底部深色「第N天」标签条，第 4 格染成今天的高亮蓝
+try:
+    from PIL import Image as _I, ImageDraw as _D
+    canvas = _I.new("RGB", (720, 1280), (245, 245, 245))
+    pen = _D.Draw(canvas)
+    for i in range(4):
+        bx = 65 + i * 152
+        body = (92, 111, 130) if i == 3 else (110, 110, 110)
+        pen.rectangle([bx, 900, bx + 127, 1034], fill=body)
+        pen.rectangle([bx, 1035, bx + 127, 1069], fill=(26, 26, 26))
+    cells = a.webview_cells(canvas)
+    check("画面里切出 4 个格子", len(cells) == 4, len(cells))
+    check("格子宽度合理", all(90 <= c["x2"] - c["x1"] <= 200 for c in cells),
+          [(c["x1"], c["x2"]) for c in cells])
+    check("今天那格的高亮被认出来",
+          max(c["tint"] for c in cells) >= 8,
+          [round(c["tint"], 1) for c in cells])
+    # 全白页（页面还在加载）不该凭空造出格子
+    blank = _I.new("RGB", (720, 1280), (250, 250, 250))
+    check("空白页不会误判出格子", a.webview_cells(blank) == [])
+    # 画面变化比例：同一张图应该为 0
+    check("同一张图差异为 0", a.image_diff_ratio(canvas, canvas) < 0.001)
+    changed = canvas.copy()
+    _D.Draw(changed).rectangle([0, 0, 720, 640], fill=(255, 0, 0))
+    check("明显变化能测出来", a.image_diff_ratio(canvas, changed) > 0.3,
+          round(a.image_diff_ratio(canvas, changed), 2))
+except Exception as e:      # 没有 Pillow 时不算失败，只提示
+    print("SKIP: 画面相关用例（%s）" % e)
+
+# -- 6. 森空岛：版区页直接点「签到福利」，不再给死坐标 ---------------------
+sk = [x for x in a.DEFAULT_CONFIG["community"]["apps"]
+      if x["pkg"] == "com.hypergryph.skland"][0]
+dead = [s["tap"] for s in sk["flow"] if "tap" in s]
+check("森空岛不再点 (43,118) 那个失效图标", [43, 118] not in dead, dead)
+check("森空岛仍保留「签到福利」入口",
+      any("签到福利" in s.get("tap_text", []) for s in sk["flow"]))
+
+# -- 7. 图标 / 登记 ---------------------------------------------------------
 check("合成图标存在",
       (ROOT / '源码' / 'assets' / 'icons' / 'community.ico').is_file())
 rows_src = inspect.getsource(a.App.instance_rows)

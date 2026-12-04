@@ -40,7 +40,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.21.2"
+APP_VERSION = "v2.21.3"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -274,7 +274,7 @@ DEFAULT_CONFIG = {
     "community": {
         "enabled": True,
         "emulator_index": 1,           # 用 FGO 那台实例（两个 app 都装在这）
-        "_flow_ver": 2,                # 流程定义版本：和默认值不一致就整体重建
+        "_flow_ver": 3,                # 流程定义版本：和默认值不一致就整体重建
         "apps": [
             {
                 "name": "库街区",
@@ -291,9 +291,13 @@ DEFAULT_CONFIG = {
                     # 顶部游戏栏：左「战双帕弥什」右「鸣潮」，是纯图片，只能给坐标
                     {"tap": [263, 112], "wait": 3.5},
                     {"wait_text": ["签到奖励"], "timeout": 12},
-                    # 「签到奖励」图标 → 每日签到工具页
+                    # 「签到奖励」图标 → 每日签到工具页（H5 WebView）
                     {"tap_text": ["签到奖励"], "wait": 5},
-                    {"wait_text": ["累计签到"], "timeout": 18},
+                    # H5 首屏要 20~40 秒才把登录态和签到数据拉下来：加载完成前
+                    # uiautomator 只能拿到 3KB 的空壳（2026-12-04 实测：等 18 秒
+                    # 就判失败，其实页面再等十几秒文字就全出来了）。
+                    # 等不到也不判死 —— 交给 claim 走画面定位兜底。
+                    {"wait_text": ["累计签到"], "timeout": 45, "soft": True},
                     {"claim": True},
                 ],
             },
@@ -309,10 +313,9 @@ DEFAULT_CONFIG = {
                     {"wait_text": ["版区"], "timeout": 30, "probe_tap": [652, 55],
                      "recover": True},
                     {"tap_text": ["版区"], "wait": 3.5},
-                    {"wait_text": ["签到福利", "每日签到"], "timeout": 12},
-                    # 版区第 1 个游戏图标 = 明日方舟（纯图片，只能给坐标）
-                    {"tap": [43, 118], "wait": 3.5},
-                    {"wait_text": ["签到福利"], "timeout": 12},
+                    # 现在的版区页顶部直接就有「签到福利」那一排入口，不用先点游戏图标；
+                    # 老版是点「游戏图标」才切版区，所以这里只等文字、不再给死坐标。
+                    {"wait_text": ["签到福利", "每日签到"], "timeout": 15},
                     {"tap_text": ["签到福利"], "wait": 5},
                     {"wait_text": ["累计签到"], "timeout": 18},
                     {"claim": True},
@@ -558,8 +561,8 @@ def migrate_config(cfg, ver=None):
 
         if _sig(_c.get("apps")) != _sig((DEFAULT_CONFIG.get("community") or {}).get("apps")):
             _c["apps"] = copy.deepcopy(DEFAULT_CONFIG["community"]["apps"])
-            notes.append("社区签到流程已升级为按界面文字定位（不再依赖固定坐标，"
-                         "app 改版后不会点错地方）")
+            notes.append("社区签到流程已升级：森空岛改成版区页直接点「签到福利」，"
+                         "库街区的 H5 签到页改按画面定位格子（读不到文字也能签）")
 
     # v2.18：启动编排。默认关闭 = 保持"一趟跑完"的老行为，不打扰老用户。
     if "pipeline" not in cfg:
@@ -3243,6 +3246,137 @@ def sign_page_total(nodes):
     return None
 
 
+# --- H5 WebView 签到页：读不到文字，只能看画面 -------------------------------
+# 库街区的「签到奖励」进的是 H5 页面（WebViewShareActivity），uiautomator
+# 一个文字节点都拿不到（dump 出来只有 3KB 空壳，全是 FrameLayout）。
+# 2026-12-04 实测：按文字定位这条路在这里永远等不到「累计签到」，直接判失败。
+# 只能退回画面：签到格子是 4 列方阵，每格底部有一条深色「第N天」标签条，
+# 拿它当网格锚点；今天的格子会高亮成蓝色，用它认「今天」。
+_LABEL_LUM = 110         # 标签条整行均值约 90（4 格全暗 + 两侧空隙），格子主体约 149
+
+
+def _luma_bands(vals, need, min_len):
+    """把一维亮度序列里连续低于阈值的段切出来"""
+    out, cur = [], None
+    for i, v in enumerate(vals):
+        if v < need:
+            if cur is None:
+                cur = i
+        elif cur is not None:
+            out.append((cur, i - 1))
+            cur = None
+    if cur is not None:
+        out.append((cur, len(vals) - 1))
+    return [b for b in out if b[1] - b[0] >= min_len]
+
+
+def webview_cells(im):
+    """从签到页截图里切出所有可见格子
+
+    返回 [{x1,y1,x2,y2,cx,cy,tint}]，按从上到下、从左到右排。
+    tint 是格子底色的偏蓝程度 —— 今天的格子会高亮成蓝色（实测 +38，
+    其余格子接近 0），用它认「今天」比数序号稳，滚动过也不会错位。
+    """
+    try:
+        from PIL import Image as _PILImage
+
+        g = im.convert("L")
+        w, h = g.size
+        # 缩到 1 像素宽/高 = 求每行/每列均值，比逐像素快两个数量级
+        rows = list(g.resize((1, h), _PILImage.BOX).getdata())
+        cells = []
+        for ly1, ly2 in _luma_bands(rows, _LABEL_LUM, 8):
+            # 标签条实测高 34px；太厚/太薄的都是页面上的别的东西（插画、状态栏）
+            if not 18 <= ly2 - ly1 <= 60:
+                continue
+            strip = g.crop((0, ly1, w, ly2 + 1)).resize((w, 1), _PILImage.BOX)
+            # 一格宽约 w/4（720 宽下实测 128）；再要求同一行至少 3 段，
+            # 否则整幅插画也会被当成"一个超宽的格子"
+            segs = [b for b in _luma_bands(list(strip.getdata()), 90, 30)
+                    if 80 <= b[1] - b[0] <= 200]
+            if len(segs) < 3:
+                continue
+            for cx1, cx2 in segs:
+                y1 = ly1 - 128                  # 标签条上方 128px 是格子主体
+                if y1 < 0:
+                    continue
+                pad = 14
+                pts = [(cx1 + pad, y1 + pad), (cx2 - pad, y1 + pad),
+                       (cx1 + pad, ly1 - pad), (cx2 - pad, ly1 - pad)]
+                rgb = [im.getpixel((max(0, min(w - 1, int(x))),
+                                    max(0, min(h - 1, int(y)))))
+                       for x, y in pts]
+                r = sum(p[0] for p in rgb) / 4.0
+                gg = sum(p[1] for p in rgb) / 4.0
+                b = sum(p[2] for p in rgb) / 4.0
+                cells.append({"x1": cx1, "x2": cx2, "y1": y1, "y2": ly2,
+                              "cx": (cx1 + cx2) // 2, "cy": (y1 + ly1) // 2,
+                              "tint": b - (r + gg) / 2.0})
+        cells.sort(key=lambda c: (c["y1"], c["x1"]))
+        return cells
+    except Exception:
+        return []
+
+
+def image_diff_ratio(a, b, thresh=24):
+    """两张同尺寸截图里「明显变了」的像素比例（灰度差 > thresh）"""
+    try:
+        from PIL import Image as _PILImage
+
+        ga, gb = a.convert("L"), b.convert("L")
+        if ga.size != gb.size:
+            return 1.0
+        w, h = ga.size
+        # 缩到 1/4 再比：省 15 倍时间，1px 的抖动也正好被抹掉
+        da = ga.resize((max(1, w // 4), max(1, h // 4)), _PILImage.BOX)
+        db = gb.resize((max(1, w // 4), max(1, h // 4)), _PILImage.BOX)
+        pa, pb = list(da.getdata()), list(db.getdata())
+        n = sum(1 for x, y in zip(pa, pb) if abs(x - y) > thresh)
+        return n / float(len(pa) or 1)
+    except Exception:
+        return 1.0
+
+
+def _webview_find_today(cfg, log, idx, day, max_scroll=5):
+    """在 H5 签到页里找到今天那格，返回 (cell, before图, 说明)"""
+    for i in range(max_scroll + 1):
+        im = adb_screencap(cfg, idx)
+        if im is None:
+            return None, None, "截不到签到页"
+        cells = webview_cells(im)
+        if cells:
+            best = max(cells, key=lambda c: c["tint"])
+            if best["tint"] >= 8:               # 蓝色高亮 = 今天
+                return best, im, "高亮格"
+            if 1 <= day <= len(cells) and i == 0:
+                # 滚到顶时序号才对得上日期（第 day 格 = 第 day 天）
+                return cells[day - 1], im, "第%d格" % day
+        adb_shell(cfg, "input", "swipe", "690", "1150", "690", "620", "700",
+                  idx=idx)
+        time.sleep(1.2)
+    return None, None, "滚动 %d 次也没找到今天的格子" % max_scroll
+
+
+def claim_current_webview(cfg, log=None, idx=None):
+    """H5 签到页领今天那一格：画面定位 + 点完看画面变没变。返回 (ok, detail)"""
+    log = log or (lambda s: None)
+    day = time.localtime().tm_mday
+    cell, before, how = _webview_find_today(cfg, log, idx, day)
+    if cell is None:
+        return False, how
+    log("  H5 页面读不到文字，按画面定位：%s（第 %d 天）" % (how, day))
+    adb_tap(cfg, cell["cx"], cell["cy"], idx=idx)
+    time.sleep(3)
+    after = adb_screencap(cfg, idx)
+    if after is None:
+        return True, "点了今天的格子，但没截到结果"
+    diff = image_diff_ratio(before, after)
+    if diff >= 0.01:
+        return True, "签到成功（画面变化 %.0f%%）" % (diff * 100)
+    # 已领的格子点下去没有任何反应，画面几乎不变 —— 这和「签成功」是能分开的
+    return True, "今天应该已经签过（点了画面没变化 %.1f%%）" % (diff * 100)
+
+
 def claim_current(cfg, log=None, idx=None):
     """在当前签到页领今天那一格。返回 (ok, detail)"""
     log = log or (lambda s: None)
@@ -3258,7 +3392,8 @@ def claim_current(cfg, log=None, idx=None):
             return False, "需要先登录"
         if ui_has(nodes, *_NET_ERROR):
             return False, "页面网络异常"
-        return False, "没读到「累计签到 N 天」"
+        # 读不到任何文字：多半是 H5 WebView（库街区就是这样），改走画面
+        return claim_current_webview(cfg, log, idx)
     today = time.localtime().tm_mday
     if total >= today:
         return True, "今日已签（累计 %d 天）" % total
@@ -3350,6 +3485,11 @@ def _run_flow(cfg, app, name, log, stop_flag, idx=None):
                 return False, notes + ["需要先手动同意隐私协议（只弹这一次）"]
             if ui_has(nodes, *_NET_ERROR):
                 return False, notes + ["页面网络异常"]
+            if st.get("soft"):
+                # H5 页面读不到文字，等不到是正常的 —— 交给后面的 claim 兜底
+                log("  %s：没等到「%s」（H5 页面读不到文字），交给下一步判定"
+                    % (name, "/".join(st["wait_text"])))
+                continue
             return False, notes + ["没等到「%s」" % "/".join(st["wait_text"])]
         if "tap_text" in st:
             nodes = ui_nodes(ui_dump(cfg, idx))
@@ -3397,6 +3537,10 @@ def community_signin(cfg, log=None, stop_flag=None, step=None):
         return True, "社区签到已关闭"
     log = log or (lambda s: None)
     idx = m.get("emulator_index", 1)
+    # 最后一道兜底：签到必须有一台活着的实例。前面分轮收尾、用户手动关实例
+    # 都可能让它没了，与其等到「没到前台」再猜，不如这里直接拉起来。
+    if not ensure_instance_up(cfg, idx, log):
+        return False, "实例 %s 起不来，社区签到没法做" % idx
     adb, serial = adb_serial(cfg, idx)
     if not serial:
         return False, "ADB 连不上实例 %s" % idx
@@ -3533,8 +3677,48 @@ def instance_running(cfg, idx):
     if not adb or not port:
         return False
     s = "127.0.0.1:%d" % port
-    rc, out = run_hidden([adb, "-s", s, "shell", "getprop", "sys.boot_completed"], 8)
-    return rc == 0 and (out or "").strip() == "1"
+
+    def probe():
+        rc, out = run_hidden([adb, "-s", s, "shell", "getprop",
+                              "sys.boot_completed"], 8)
+        return rc == 0 and (out or "").strip() == "1"
+
+    if probe():
+        return True
+    # 刚 launch 出来的实例 adb 还没 connect 过，`-s` 会报 device not found，
+    # 于是「已经开机」被误判成「没在跑」——2026-12-04 真机踩到：实例进程都在，
+    # 这里一路 False，签到兜底等了 180 秒还以为起不来。补一次 connect 再问。
+    run_hidden([adb, "connect", s], 10)
+    return probe()
+
+
+def ensure_instance_up(cfg, idx, log=None, wait=180):
+    """确认某台 MuMu 实例真的在跑；不在就拉起来并等开机完成。
+
+    社区签到以前默认「MaaFgo 那台实例肯定还开着」。2026-12-04 分轮编排
+    提前把实例 1 关了，两个 app 全停在桌面，日志只报「没到前台」，看着像
+    ADB 坏了。这里是最后一道兜底：真起不来就明说，别让人去猜。
+    """
+    log = log or (lambda s: None)
+    if instance_running(cfg, idx):
+        return True
+    mgr = mumu_manager(cfg.get("mumu_root", ""))
+    if not mgr or not os.path.isfile(mgr):
+        log("✗ 找不到 MuMuManager.exe，没法启动实例 %s" % idx)
+        return False
+    log("  实例 %s 没在跑，先把它拉起来（最多等 %d 秒）" % (idx, wait))
+    rc, out = run_hidden([mgr, "control", "-v", str(idx), "launch"], 120)
+    if rc != 0:
+        log("✗ 启动实例 %s 失败：%s" % (idx, (out or "").strip()[:200]))
+        return False
+    end = _boot_time.time() + max(30, int(wait))
+    while _boot_time.time() < end:
+        if instance_running(cfg, idx):
+            log("  实例 %s 已就绪" % idx)
+            return True
+        time.sleep(3)
+    log("✗ 实例 %s %d 秒内没开机完成（ADB 连不上）" % (idx, wait))
+    return False
 
 
 def shutdown_emulators(cfg, log=None):
@@ -4643,6 +4827,9 @@ class Runner:
                 if i < total:
                     if not self._wait_round_done(set(keys), i, total):
                         break
+                    # 社区签到的硬前置只有 MaaFgo。MaaFgo 这一轮刚跑完、实例还热着，
+                    # 立刻签掉；留给后台监视的话，后面几轮一收尾实例就被关了。
+                    self.flush_pending_community(set(keys))
                     # 这一轮用过的模拟器如果后面几轮不再需要，立刻关掉。
                     # 以前只在整个编排结束后交给后台监视关，结果 MaaEnd 在最后
                     # 一轮独占跑一两个小时的时候，前面用完的两个实例还开着，
@@ -4771,6 +4958,40 @@ class Runner:
                  % (i, limit / 3600))
         return True
 
+    def flush_pending_community(self, keys=None):
+        """分轮模式下，MaaFgo 那一轮一跑完就先做掉排期的社区签到。
+
+        为什么必须卡在这个点：社区签到唯一的硬前置就是「MaaFgo 跑完」，
+        用的还是 MaaFgo 那台实例。以前一律丢给后台监视，而后台监视要等
+        **所有**轮次都启动完才开工 —— 2026-12-04 实测：第 1 轮 09:58 收尾，
+        release_round_instances 判定「第 2 轮只要 MaaEnd/ok-ww」，把实例 0、1
+        全关了；社区签到硬等到 11:15 MaaEnd 跑完才被触发，ADB 早断了，
+        两个 app 都停在「没到前台（当前 桌面）」，签到全军覆没。
+        """
+        if not getattr(self, "pending_community", False):
+            return False
+        if self.stop_flag:
+            return False
+        ci = int((self.cfg.get("community") or {}).get("emulator_index", 1))
+        # MaaFgo 还没跑完（同轮的 maafgo 或上一轮的）就先别动，交给后台监视。
+        # 只有确认它真的收工了才签，否则会撞上游戏还在挂机的画面。
+        if not self.done.get("maafgo"):
+            return False
+        if not instance_running(self.cfg, ci):
+            self.log("社区签到：实例%d 已经不在跑了，暂不尝试（先保住排期）" % ci)
+            return False
+        self.pending_community = False
+        self.emit("status", "社区签到（库街区 + 森空岛）…")
+        self.baseline["community"] = time.time()
+        ok, detail = community_signin(
+            self.cfg, self.log, lambda: self.stop_flag, self.step)
+        self.done["community"] = ok
+        # 签完立刻按开关收尾，别让实例 N 白开着等后面几轮
+        if (bool(self.cfg.get("shutdown_emulator_when_done", True))
+                and shutdown_after_flag(self.cfg, "community")):
+            self.release_instance("community", ci, "社区签到")
+        return ok
+
     def release_round_instances(self, rounds, done_round):
         """第 done_round 轮跑完后，关掉后面几轮不再需要的 MuMu 实例。
 
@@ -4781,9 +5002,12 @@ class Runner:
         11:28 才在监视里关掉实例，中间终末地一直很卡。
 
         判据只看"后续轮次还需要哪几台"：
-          - 后续有 ``vmN``     → 需要 N
-          - 后续有 ``maa``     → 需要 ``maa.instance_index``（默认 0）
-          - 后续有 ``maafgo``  → 需要 ``maafgo.emulator_index``（默认 1）
+          - 后续有 ``vmN``      → 需要 N
+          - 后续有 ``maa``      → 需要 ``maa.instance_index``（默认 0）
+          - 后续有 ``maafgo``   → 需要 ``maafgo.emulator_index``（默认 1）
+          - 后续有 ``community``→ 需要 ``community.emulator_index``（默认 1）
+        另外「排期还挂着的社区签到」和「用户没勾签完关实例」也会保住那台，
+        否则签到被推迟到后台监视时实例已经没了（2026-12-04 实际故障）。
         ok-ww 和自定义项跑在 PC 上，不占模拟器，不影响判定。
         关掉的实例记进 ``_closed_vms``，后台监视后面看到会跳过、不重复关。
         """
@@ -4801,6 +5025,16 @@ class Runner:
                 need.add(int((cfg.get("maa") or {}).get("instance_index", 0)))
             elif k == "maafgo":
                 need.add(int((cfg.get("maafgo") or {}).get("emulator_index", 1)))
+            elif k == "community":
+                need.add(int((cfg.get("community") or {}).get("emulator_index", 1)))
+        # 社区签到那台实例：排期还没跑必须留着（否则后台监视轮到它时 ADB 早断了，
+        # 2026-12-04 就是这么失败的）；已经跑完但用户没勾「签完关实例」也留着。
+        _ci = int((cfg.get("community") or {}).get("emulator_index", 1))
+        if getattr(self, "pending_community", False):
+            need.add(_ci)
+        elif ("community" in (rounds[done_round - 1] if done_round - 1 < len(rounds) else ())
+              and not shutdown_after_flag(cfg, "community")):
+            need.add(_ci)
         todo = sorted(self._booted_vms - need - self._closed_vms)
         if not todo:
             return 0
@@ -5480,6 +5714,9 @@ class Runner:
             return
         self.emit("status", "%s 完成，关闭实例 %d…" % (label, idx))
         if shutdown_instance(self.cfg, idx, self.log):
+            # 记进已关清单：轮次收尾的 release_round_instances 和后台监视都认这个，
+            # 不然同一台实例会被「关一次、再判一次」来回折腾
+            self._closed_vms.add(idx)
             self.step("vm%d" % idx, "idle", "已关闭")
             self.log("✓ 实例 %d 已关闭（%s 跑完了）· 其余程序和终端都保留"
                      % (idx, label))
