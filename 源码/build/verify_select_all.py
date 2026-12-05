@@ -11,6 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / '源码'))
+import _winpos                     # noqa: F401  窗口放到显示器 1，不占主屏
 import daily_launcher as a          # noqa: E402
 
 CHECKS = 0

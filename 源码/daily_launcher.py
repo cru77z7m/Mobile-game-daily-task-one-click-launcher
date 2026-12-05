@@ -40,7 +40,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.21.3"
+APP_VERSION = "v2.21.5"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -288,9 +288,12 @@ DEFAULT_CONFIG = {
                     {"dismiss": ["我知道了", "以后再说"]},
                     {"wait_text": ["每日补给", "签到奖励", "连签"], "timeout": 25,
                      "recover": True},
-                    # 顶部游戏栏：左「战双帕弥什」右「鸣潮」，是纯图片，只能给坐标
-                    {"tap": [263, 112], "wait": 3.5},
-                    {"wait_text": ["签到奖励"], "timeout": 12},
+                    # 顶部游戏栏：左「战双帕弥什」右「鸣潮」，是纯图片，只能给坐标。
+                    # 但首页默认就停在鸣潮版块，已经能看到「签到奖励」时这一下纯属多余，
+                    # 而且坐标一改版就会点空（2026-12-06 实测把签到页切走了）。
+                    {"wait_text": ["签到奖励"], "timeout": 8, "soft": True},
+                    {"tap": [263, 112], "wait": 3.5, "skip_if_text": ["签到奖励"]},
+                    {"wait_text": ["签到奖励"], "timeout": 15},
                     # 「签到奖励」图标 → 每日签到工具页（H5 WebView）
                     {"tap_text": ["签到奖励"], "wait": 5},
                     # H5 首屏要 20~40 秒才把登录态和签到数据拉下来：加载完成前
@@ -3357,10 +3360,26 @@ def _webview_find_today(cfg, log, idx, day, max_scroll=5):
     return None, None, "滚动 %d 次也没找到今天的格子" % max_scroll
 
 
+_GAME_DAY_RESET = 0       # 社区签到 0 点重置（用户确认；FGO 那边是 04:00，签到这层不用管）
+
+
+def game_day(ts=None):
+    """游戏里的「今天」是几号。
+
+    社区签到按 **0 点** 重置，直接用系统日期即可。之所以包一层，是把它和
+    「几点算新的一天」这件事绑在一起——以后要是哪个入口改了重置时间，
+    只动 _GAME_DAY_RESET 一个常量。
+    """
+    t = time.localtime(ts) if ts is not None else time.localtime()
+    if _GAME_DAY_RESET and t.tm_hour < _GAME_DAY_RESET:
+        t = time.localtime(time.mktime(t) - 86400)
+    return t.tm_mday
+
+
 def claim_current_webview(cfg, log=None, idx=None):
     """H5 签到页领今天那一格：画面定位 + 点完看画面变没变。返回 (ok, detail)"""
     log = log or (lambda s: None)
-    day = time.localtime().tm_mday
+    day = game_day()
     cell, before, how = _webview_find_today(cfg, log, idx, day)
     if cell is None:
         return False, how
@@ -3375,6 +3394,29 @@ def claim_current_webview(cfg, log=None, idx=None):
         return True, "签到成功（画面变化 %.0f%%）" % (diff * 100)
     # 已领的格子点下去没有任何反应，画面几乎不变 —— 这和「签成功」是能分开的
     return True, "今天应该已经签过（点了画面没变化 %.1f%%）" % (diff * 100)
+
+
+def _scroll_find_day(cfg, idx, target, max_pages=8):
+    """在签到页里翻页找「第N天」这个格子。
+
+    H5 的整月签到是长列表，uiautomator **只暴露当前视口里的节点** ——
+    页面停在顶部时，第 9 天以后的格子 dump 里根本没有。
+    2026-12-06 实测：页面滚回顶部后 `ui_find(nodes, "第6天")` 直接返回 None，
+    程序误判成「找不到格子」。这里先回顶，再一屏一屏往下翻。
+    """
+    for _ in range(2):          # 先回顶，保证从第 1 行开始数
+        adb_shell(cfg, "input", "swipe", "690", "420", "690", "1150", "400",
+                  idx=idx)
+        time.sleep(0.9)
+    for _page in range(max_pages):
+        nodes = ui_nodes(ui_dump(cfg, idx))
+        lb = ui_find(nodes, target, exact=True)
+        if lb is not None:
+            return nodes, lb
+        adb_shell(cfg, "input", "swipe", "690", "1150", "690", "640", "600",
+                  idx=idx)
+        time.sleep(1.2)
+    return None, None
 
 
 def claim_current(cfg, log=None, idx=None):
@@ -3394,13 +3436,19 @@ def claim_current(cfg, log=None, idx=None):
             return False, "页面网络异常"
         # 读不到任何文字：多半是 H5 WebView（库街区就是这样），改走画面
         return claim_current_webview(cfg, log, idx)
-    today = time.localtime().tm_mday
+    today = game_day()
     if total >= today:
         return True, "今日已签（累计 %d 天）" % total
     target = "第%d天" % (total + 1)
     label = ui_find(nodes, target, exact=True)
     if label is None:
-        return False, "找不到「%s」格子" % target
+        # H5 只暴露可见节点：目标格子可能在屏幕外。先翻页找，别急着判失败。
+        log("  当前视口里没有「%s」，翻页找一下" % target)
+        nodes, label = _scroll_find_day(cfg, idx, target)
+    if label is None:
+        # 翻完还找不到：可能格子确实没渲染出来，交给画面兜底（它自己会滚动）
+        log("  翻完也没看到「%s」格子，改按画面定位" % target)
+        return claim_current_webview(cfg, log, idx)
     box = ui_container(nodes, label) or label
     adb_tap(cfg, *ui_center(box), idx=idx)
     end = _boot_time.time() + 4
@@ -3500,6 +3548,16 @@ def _run_flow(cfg, app, name, log, stop_flag, idx=None):
             time.sleep(st.get("wait", 3))
             continue
         if "tap" in st:
+            # skip_if_text：屏幕上已经出现目标文字就别点了。
+            # 库街区首页顶部那条游戏栏（战双/鸣潮）的坐标一改版就点空，
+            # 2026-12-06 实测 (263,112) 直接把「签到奖励」页面切走，
+            # 后面怎么等都等不回来。
+            if st.get("skip_if_text"):
+                nodes = ui_nodes(ui_dump(cfg, idx))
+                if ui_has(nodes, *st["skip_if_text"]):
+                    log("  %s：屏幕上已经有「%s」，跳过这次坐标点击"
+                        % (name, "/".join(st["skip_if_text"])))
+                    continue
             x, y = st["tap"]
             adb_tap(cfg, x, y, idx=idx)
             time.sleep(st.get("wait", 3))
@@ -4244,6 +4302,8 @@ class Runner:
         self.baseline = {}        # 各程序"本次启动"时刻，用于区分上一轮日志
         self.done = {}            # 各程序的任务完成检测结果
         self.monitor_on = False   # 后台完成监视是否已启动
+        self._comm_watch_on = False   # 社区签到的「MaaFgo 一完成就做」小线程
+        self._comm_lock = threading.Lock()
         self.skip = set()         # 自检认为"这次跑不了"的项（vm0/maa/maafgo/maaend/okww）
         self.only = None          # 本次只跑这些项（开机点「是」时由 App 设置）
         # 任务侧判定为失败（不是用户取消）。失败和取消必须分开：
@@ -4824,6 +4884,9 @@ class Runner:
                 self._one_pass(set(keys), monitor=False)
                 if self.stop_flag or self.failed:
                     break
+                # MaaFgo 打冠位战能跑四五个小时，第 1 轮必然超时放行。从这一轮起
+                # 就让小线程盯着它，完成了立刻签到，不再等后面 MaaEnd 跑完才开监视。
+                self.start_community_watch()
                 if i < total:
                     if not self._wait_round_done(set(keys), i, total):
                         break
@@ -4972,6 +5035,18 @@ class Runner:
             return False
         if self.stop_flag:
             return False
+        # 后台监视和「MaaFgo 一完成就签」的小线程可能同时看到排期，抢同一台实例。
+        # 先拿锁再判，否则两边各签一遍（第二遍会撞上已经签完的页面）。
+        if not self._comm_lock.acquire(blocking=False):
+            return False
+        try:
+            return self._flush_pending_community_locked()
+        finally:
+            self._comm_lock.release()
+
+    def _flush_pending_community_locked(self):
+        if not getattr(self, "pending_community", False):
+            return False
         ci = int((self.cfg.get("community") or {}).get("emulator_index", 1))
         # MaaFgo 还没跑完（同轮的 maafgo 或上一轮的）就先别动，交给后台监视。
         # 只有确认它真的收工了才签，否则会撞上游戏还在挂机的画面。
@@ -4991,6 +5066,46 @@ class Runner:
                 and shutdown_after_flag(self.cfg, "community")):
             self.release_instance("community", ci, "社区签到")
         return ok
+
+    def start_community_watch(self):
+        """起一个只盯 MaaFgo 的小线程：它一跑完就签到，不等后面的轮次。
+
+        为什么要单独起：MaaFgo 的「冠位戴冠战」实测 battle_count=99，一场两三分钟
+        就是四五个小时。分轮模式下第 1 轮会被 pipeline_round_timeout_hours（默认 4h）
+        超时放行，接着跑第 2 轮 MaaEnd（又是一个多小时）。社区签到原来只能等
+        **所有**轮次启动完、后台监视开工才触发 —— 期间实例 1 白开着，签到也一直拖着
+        （2026-12-05 实测：09:58 起跑，13:58 超时，15:25 才开监视）。
+        """
+        if not getattr(self, "pending_community", False):
+            return False
+        if getattr(self, "_comm_watch_on", False):
+            return False
+        self._comm_watch_on = True
+        threading.Thread(target=self._community_watch_loop, daemon=True).start()
+        return True
+
+    def _community_watch_loop(self):
+        cfg = self.cfg
+        quiet = float((cfg.get("maafgo") or {}).get("quiet", 60))
+        poll = max(10, int(cfg.get("monitor_poll", 20)))
+        t0 = time.time()
+        limit = float(cfg.get("monitor_max_hours", 10)) * 3600
+        while time.time() - t0 < limit:
+            if self.stop_flag or not self.pending_community:
+                return
+            if "maafgo" not in self.baseline:
+                return
+            hits = scan_logs_multi(maafgo_log_files(cfg),
+                                   (MXU_START_MARK, MXU_DONE_MARK),
+                                   self.baseline["maafgo"])
+            st, ts = hits.get(MXU_START_MARK), hits.get(MXU_DONE_MARK)
+            if ts and (st is None or ts >= st) and time.time() - ts >= quiet:
+                self.done["maafgo"] = True
+                self.log("✓ MaaFgo 任务已完成（%s）· 立刻接社区签到，不等后面的轮次"
+                         % time.strftime("%H:%M:%S", time.localtime(ts)))
+                self.flush_pending_community()
+                return
+            time.sleep(poll)
 
     def release_round_instances(self, rounds, done_round):
         """第 done_round 轮跑完后，关掉后面几轮不再需要的 MuMu 实例。
@@ -5808,19 +5923,12 @@ class Runner:
                              % (time.strftime("%H:%M:%S", time.localtime(ts)),
                                 int(quiet)))
                     self.step("maafgo", "ok", "任务已完成")
-                    # MaaFgo 跑完：先做社区签到（要用这台实例），再按各自的开关关
+                    # MaaFgo 跑完：先做社区签到（要用这台实例），再按各自的开关关。
+                    # 走 flush 是为了共用那把锁 —— 盯 MaaFgo 的小线程也可能同时
+                    # 看到"已完成"，不共用的话两边会各签一遍。
                     if getattr(self, "pending_community", False):
-                        self.pending_community = False
-                        self.emit("status", "社区签到（库街区 + 森空岛）…")
-                        self.baseline["community"] = time.time()
-                        ok, detail = community_signin(
-                            cfg, self.log, lambda: self.stop_flag, self.step)
-                        self.done["community"] = ok
-                        if close_after("community"):
-                            self.release_instance(
-                                "community",
-                                int((cfg.get("community") or {})
-                                    .get("emulator_index", 1)), "社区签到")
+                        self.done["maafgo"] = True
+                        self.flush_pending_community()
                     if want_emu and close_after("maafgo"):
                         self.release_instance("maafgo", inst_of.get("maafgo"), "MaaFgo")
 
@@ -9973,6 +10081,17 @@ class App(VisualShell):
         # Fit the work area at high DPI; overflowing task tiles remain scrollable.
         work = wt.RECT()
         user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0)
+        # 跑 UI 回归时把窗口挪到另一台屏（--display 1 / DL_TEST_DISPLAY），
+        # 免得弹窗盖住用户正在用的那块。正常启动没有这两个入口，行为不变。
+        _want = request_display()
+        if _want:
+            _box = display_workarea(_want)
+            if _box:
+                work = wt.RECT(_box[0], _box[1], _box[2], _box[3])
+                log_line("窗口指定显示器 %s：工作区 (%d,%d)-(%d,%d)"
+                         % ((_want,) + _box))
+            else:
+                log_line("没找到显示器 %s，窗口仍放主屏" % _want)
         if work.right > work.left and work.bottom > work.top:
             cw = min(cw, work.right-work.left-self.S(24))
             ch = min(ch, work.bottom-work.top-self.S(56))
@@ -9998,7 +10117,7 @@ class App(VisualShell):
         except Exception:
             pass
 
-        user32.ShowWindow(hwnd, 5)
+        user32.ShowWindow(hwnd, 4 if _want else 5)   # 测试模式用 SW_SHOWNOACTIVATE，不抢焦点
         user32.UpdateWindow(hwnd)
         user32.SetTimer(hwnd, 1, 120, None)
         _TMARK["win"] = _boot_time.time()
@@ -10068,19 +10187,127 @@ class App(VisualShell):
 
 
 # ----------------------------------------------------------------------------
+# 多显示器：把窗口放到指定那一台
+#
+# 用户有两台屏：主屏在用，跑 UI 回归时窗口弹上来会直接盖住他的活。
+# build/verify_*.py 里都 setdefault 了 DL_TEST_DISPLAY=1，窗口就落到另一台；
+# 正常双击启动不受影响（默认还是主屏居中）。
+# ----------------------------------------------------------------------------
+def request_display():
+    """窗口要放哪台显示器：--display 1 / --display=1 / 环境变量 DL_TEST_DISPLAY"""
+    for i, v in enumerate(sys.argv):
+        if v == "--display" and i + 1 < len(sys.argv):
+            return (sys.argv[i + 1] or "").strip() or None
+        if v.startswith("--display="):
+            return v.split("=", 1)[1].strip() or None
+    v = (os.environ.get("DL_TEST_DISPLAY") or "").strip()
+    return v or None
+
+
+def list_displays():
+    """[(设备名, 屏幕区(left,top,right,bottom), 工作区(...), 是否主屏), ...]
+
+    设备名形如 ``\\\\.\\DISPLAY1``，尾部数字就是 Windows 显示设置里的「显示器 N」。
+    """
+    items = []
+
+    class _MIEX(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD),
+                    ("rcMonitor", wt.RECT),
+                    ("rcWork", wt.RECT),
+                    ("dwFlags", wt.DWORD),
+                    ("szDevice", wt.WCHAR * 32)]
+
+    def _cb(hmon, hdc, lprc, lp):
+        mi = _MIEX()
+        mi.cbSize = ctypes.sizeof(mi)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            items.append((mi.szDevice,
+                          (mi.rcMonitor.left, mi.rcMonitor.top,
+                           mi.rcMonitor.right, mi.rcMonitor.bottom),
+                          (mi.rcWork.left, mi.rcWork.top,
+                           mi.rcWork.right, mi.rcWork.bottom),
+                          bool(mi.dwFlags & 1)))
+        return 1
+
+    proc = ctypes.WINFUNCTYPE(ctypes.c_int, wt.HMONITOR, wt.HDC,
+                              ctypes.POINTER(wt.RECT), wt.LPARAM)(_cb)
+    try:
+        user32.EnumDisplayMonitors(None, None, proc, 0)
+    except Exception:
+        return []
+    return items
+
+
+def display_workarea(target):
+    """按 target 挑一台显示器的工作区；挑不到返回 None（调用方退回主屏）。
+
+    target 认这几种写法：
+      ``1`` / ``2``   Windows 显示设置里的编号（即 ``\\\\.\\DISPLAYn``）
+      ``primary``     主屏      ``secondary``  另一台
+      ``left``/``right``  按左右位置
+    """
+    items = list_displays()
+    if not items:
+        return None
+    t = (target or "").strip().lower()
+    if t in ("primary", "main", "0"):
+        pick = [x for x in items if x[3]]
+    elif t in ("secondary", "other"):
+        pick = [x for x in items if not x[3]]
+    elif t in ("left", "right"):
+        ordered = sorted(items, key=lambda x: x[1][0])
+        pick = [ordered[0] if t == "left" else ordered[-1]]
+    elif t.isdigit():
+        pick = [x for x in items if x[0].upper().endswith("DISPLAY" + t)]
+    else:
+        return None
+    return pick[0][2] if pick else None
+
+
+def display_at(x, y):
+    """(x, y) 落在哪台显示器上 → (设备名, 屏幕区)；找不到返回 (None, None)"""
+    for dev, mon, _work, _pri in list_displays():
+        if mon[0] <= x < mon[2] and mon[1] <= y < mon[3]:
+            return dev, mon
+    return None, None
+
+
+# ----------------------------------------------------------------------------
 # 调试：整屏截图（--shot 输出路径）
 # ----------------------------------------------------------------------------
 def screenshot(path, rect=None):
     if path.lower().endswith((".py", ".json", ".exe", ".bat")):
         log_line("拒绝写入 %s（防止覆盖程序文件）" % path)
         return
-    hdc_screen = user32.GetDC(None)
-    cw = user32.GetSystemMetrics(0)
-    ch = user32.GetSystemMetrics(1)
+    # 抓屏要抓到**目标所在的那台显示器**上：GetDC(None) 配负的源坐标抓不到
+    # 主屏左边那台（2026-12-06 实测：整张截出来是主屏内容）。
+    # CreateDC("DISPLAY", "\\.\DISPLAYn") 拿到的才是那台屏自己的 DC，原点在它左上角。
+    if rect:
+        gx, gy, ow, oh = rect
+    else:
+        gx = gy = 0
+        ow = user32.GetSystemMetrics(0)
+        oh = user32.GetSystemMetrics(1)
+    dev, mon = display_at(gx + ow // 2, gy + oh // 2)
+    if dev:
+        gdi32.CreateDCW.restype = wt.HDC
+        gdi32.CreateDCW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_void_p]
+        hdc_screen = gdi32.CreateDCW("DISPLAY", dev, None, None)
+        ox, oy = mon[0], mon[1]
+    else:
+        hdc_screen = user32.GetDC(None)
+        ox = oy = 0
+    if not hdc_screen:
+        log_line("截图失败：拿不到 %s 的屏幕 DC" % (dev or "主屏"))
+        return
+    x0 = max(0, gx - ox)
+    y0 = max(0, gy - oy)
+    cw, ch = ow, oh
     mem = gdi32.CreateCompatibleDC(hdc_screen)
     bmp = gdi32.CreateCompatibleBitmap(hdc_screen, cw, ch)
     gdi32.SelectObject(mem, bmp)
-    gdi32.BitBlt(mem, 0, 0, cw, ch, hdc_screen, 0, 0, 0x00CC0020)
+    gdi32.BitBlt(mem, 0, 0, cw, ch, hdc_screen, x0, y0, 0x00CC0020)
     bi = BITMAPINFOHEADER()
     bi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
     bi.biWidth = cw
@@ -10092,13 +10319,8 @@ def screenshot(path, rect=None):
     import zlib, struct
     data = buf.raw
     row = cw * 4
-    x0, y0, ow, oh = 0, 0, cw, ch
-    if rect:
-        x0, y0, ow, oh = rect
-        x0 = max(0, x0)
-        y0 = max(0, y0)
-        ow = min(ow, cw - x0)
-        oh = min(oh, ch - y0)
+    x0 = y0 = 0            # 位图本身就是目标区域，不用再裁
+    ow, oh = cw, ch
     raw = bytearray()
     for yy in range(y0, y0 + oh):
         line = data[yy * row + x0 * 4: yy * row + (x0 + ow) * 4]
@@ -10340,8 +10562,14 @@ def main():
             time.sleep(1.4)
             try:
                 hwnd = app.hwnd
-                user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
-                user32.SetForegroundWindow(hwnd)
+                if request_display():
+                    # 测试模式（窗口在另一台屏）：置顶但不激活。SetForegroundWindow
+                    # 会把键盘焦点从用户手上抢到副屏，正在打的字直接丢。
+                    user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0,
+                                        0x0001 | 0x0002 | 0x0040 | 0x0010)
+                else:
+                    user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+                    user32.SetForegroundWindow(hwnd)
                 time.sleep(0.6)
                 r = wt.RECT()
                 user32.GetWindowRect(hwnd, ctypes.byref(r))

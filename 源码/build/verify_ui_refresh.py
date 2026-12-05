@@ -42,6 +42,7 @@ assert effects.mix_color(0, 0xffffff, 0) == 0
 assert effects.mix_color(0, 0xffffff, 1) == 0xffffff
 print('PASS: Win10 gate / missing DLL / HRESULT failure / enable-disable / color endpoints')
 
+import _winpos                     # noqa: F401  窗口放到显示器 1，不占主屏
 import daily_launcher as app
 cfg = copy.deepcopy(app.DEFAULT_CONFIG)
 cfg.update(json.loads((ROOT / 'config.json').read_text(encoding='utf-8-sig')))

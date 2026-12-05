@@ -102,6 +102,7 @@ check("容器包含标签坐标",
 tapped = []
 a.ui_dump = lambda cfg, idx=None, retry=4: XML
 a.adb_tap = lambda cfg, x, y, idx=None: tapped.append((x, y)) or True
+_real_time = a.time
 a.time = type("T", (), {"localtime": staticmethod(lambda *a2, **k: type("S", (), {"tm_mday": 5})()),
                         "sleep": staticmethod(lambda s: None),
                         "time": __import__("time").time})()
@@ -112,6 +113,7 @@ check("累计 3 天点了第 4 天", ok and tapped and (tapped[0][0], tapped[0][
 tapped.clear()
 ok2, d2 = a.claim_current(a.DEFAULT_CONFIG)   # 今天 5 号 > 累计 3 天，会继续点
 check("累计不足今天会继续点", ok2 and tapped, d2)
+a.time = _real_time          # 必须还回去：后面的日期用例还要用真 time
 
 # -- 3. 设置页 / 按钮 / 路由 ------------------------------------------------
 src = inspect.getsource(a.App.settings_rows)
@@ -185,7 +187,8 @@ loop = inspect.getsource(a.Runner._monitor_loop)
 check("MaaFgo 完成后触发签到", "pending_community" in loop)
 check("按项判关实例(maa)", 'close_after("maa")' in loop)
 check("按项判关实例(maafgo)", 'close_after("maafgo")' in loop)
-check("按项判关实例(community)", 'close_after("community")' in loop)
+check("监视里改走 flush（和小线程共用锁）",
+      'flush_pending_community()' in loop)
 
 # -- 5. H5 签到页（库街区）：读不到文字时的画面兜底 -----------------------
 # 2026-12-04 故障：库街区的「签到奖励」进的是 H5 WebView，页面没加载完时
@@ -243,7 +246,54 @@ check("森空岛不再点 (43,118) 那个失效图标", [43, 118] not in dead, d
 check("森空岛仍保留「签到福利」入口",
       any("签到福利" in s.get("tap_text", []) for s in sk["flow"]))
 
-# -- 7. 图标 / 登记 ---------------------------------------------------------
+# -- 7. 游戏日（04:00 重置）+ 坐标点击保护 --------------------------------
+# 2026-12-06 00:16 实测：系统日期已经是 6 号，但国服签到 04:00 才重置，
+# 游戏里还是 12-05（累计 5 天、第 5 天已领）。程序按 6 号去点「第6天」，
+# 那格还没开放，点破天也没反应，最后误判成「找不到格子」。
+import time as _tm
+
+
+def _ts(y, mo, d, h, mi):
+    return _tm.mktime((y, mo, d, h, mi, 0, 0, 0, -1))
+
+
+check("0 点重置：凌晨 0:30 就是当天", a.game_day(_ts(2026, 12, 6, 0, 30)) == 6,
+      a.game_day(_ts(2026, 12, 6, 0, 30)))
+check("0 点重置：跨月 0:30 是 1 号", a.game_day(_ts(2026, 12, 1, 0, 30)) == 1,
+      a.game_day(_ts(2026, 12, 1, 0, 30)))
+check("白天当然还是当天", a.game_day(_ts(2026, 12, 6, 13, 0)) == 6,
+      a.game_day(_ts(2026, 12, 6, 13, 0)))
+check("claim_current 用游戏日判今天", "game_day()" in claim_src)
+
+# skip_if_text：屏幕上已经有目标文字就别再点那个死坐标
+_tapped = []
+_old_dump, _old_tap2 = a.ui_dump, a.adb_tap
+a.ui_dump = lambda cfg, idx=None, retry=4: (
+    '<hierarchy><node text="签到奖励" class="android.widget.TextView" '
+    'bounds="[40,240][200,280]" clickable="true"/></hierarchy>')
+a.adb_tap = lambda cfg, x, y, idx=None: (_tapped.append((x, y)) or True)
+a._run_flow(cfg_t, {"flow": [{"tap": [263, 112], "wait": 0,
+                             "skip_if_text": ["签到奖励"]}]},
+            "T", lambda s: None, None, 1)
+check("屏幕上已有「签到奖励」就跳过死坐标", _tapped == [], _tapped)
+
+_tapped.clear()
+a.ui_dump = lambda cfg, idx=None, retry=4: (
+    '<hierarchy><node text="别的页面" class="android.widget.TextView" '
+    'bounds="[0,0][100,50]" clickable="true"/></hierarchy>')
+a._run_flow(cfg_t, {"flow": [{"tap": [263, 112], "wait": 0,
+                             "skip_if_text": ["签到奖励"]}]},
+            "T", lambda s: None, None, 1)
+check("没有目标文字时照常点击", _tapped == [(263, 112)], _tapped)
+a.ui_dump, a.adb_tap = _old_dump, _old_tap2
+
+claim_src2 = inspect.getsource(a.claim_current)
+check("格子不在视口时翻页找（H5 只暴露可见节点）",
+      "_scroll_find_day" in claim_src2, claim_src2[:80])
+check("翻完仍找不到就转画面定位",
+      "claim_current_webview" in claim_src2)
+
+# -- 8. 图标 / 登记 ---------------------------------------------------------
 check("合成图标存在",
       (ROOT / '源码' / 'assets' / 'icons' / 'community.ico').is_file())
 rows_src = inspect.getsource(a.App.instance_rows)

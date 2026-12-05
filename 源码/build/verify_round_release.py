@@ -304,7 +304,60 @@ try:
     ok = r.flush_pending_community({'maafgo'})
     check("没有排期 → flush 不动任何东西", ok is False and closed == [], str(closed))
 
-    # ---- 12. 静态接线 -------------------------------------------------------
+    # ---- 12. MaaFgo 一跑几小时：超时放行后也要能立刻签 ----------------------
+    # 2026-12-05 实测：冠位戴冠战 battle_count=99，第 1 轮 09:58 起跑、13:58 超时放行，
+    # 后台监视要等第 2 轮 MaaEnd 跑完（15:25）才开工，签到一直拖着。
+    import time as _t
+    real_thread = a.threading.Thread
+
+    reset()
+    r = make_runner()
+    started = []
+
+    class FakeThread(object):
+        def __init__(self, target=None, daemon=None):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    a.threading.Thread = FakeThread
+    ok0 = r.start_community_watch()
+    check("没有排期时不起线程", ok0 is False and started == [], "%s/%s" % (ok0, started))
+    r.pending_community = True
+    ok1 = r.start_community_watch()
+    ok2 = r.start_community_watch()
+    check("有排期时起一个盯 MaaFgo 的线程",
+          ok1 is True and len(started) == 1, "%s/%s" % (ok1, started))
+    check("重复调用不会起第二个线程", ok2 is False and len(started) == 1,
+          "%s/%s" % (ok2, started))
+    a.threading.Thread = real_thread
+
+    # 盯到完成标记就立刻 flush，不等后面的轮次
+    reset()
+    r = make_runner()
+    r.pending_community = True
+    r.baseline = {'maafgo': 1000.0}
+    flushed = []
+    real_scan = a.scan_logs_multi
+    a.scan_logs_multi = lambda files, marks, since: {a.MXU_DONE_MARK: _t.time() - 300}
+    r.flush_pending_community = lambda keys=None: (flushed.append('flush') or True)
+    r._community_watch_loop()
+    a.scan_logs_multi = real_scan
+    check("盯到 MaaFgo 完成就立刻签到", flushed == ['flush'], str(flushed))
+    check("顺手把 maafgo 标成完成", r.done.get('maafgo') is True, str(r.done))
+
+    # 两个线程同时看到排期时，锁要挡住第二个
+    reset()
+    r = make_runner()
+    r.pending_community = True
+    r.done['maafgo'] = True
+    r._comm_lock.acquire()
+    busy = r.flush_pending_community()
+    r._comm_lock.release()
+    check("另一个线程正在签时不会再签一遍", busy is False, str(busy))
+
+    # ---- 13. 静态接线 -------------------------------------------------------
     src_run = inspect.getsource(a.Runner.run)
     check("run() 里 flush 在 release 之前（先签再关实例）",
           src_run.index('flush_pending_community') < src_run.index('release_round_instances'))
