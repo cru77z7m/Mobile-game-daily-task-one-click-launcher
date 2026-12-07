@@ -225,6 +225,34 @@ try:
     check("排期还挂着社区签到 → 实例 1 不关，只关 0",
           n == 1 and closed == [0], '%s / %s' % (n, closed))
 
+    # 11a2. 签到**正在跑**（排期已消费、busy=True）→ 同样必须保住实例
+    # 2026-12-07 实测：11:56:53 签到开跑，11:56:58 第 1 轮收尾把实例 1 关了，
+    # 库街区/森空岛又停在「没到前台（当前 桌面）」。
+    reset()
+    r = make_runner()
+    r._booted_vms = {0, 1}
+    r.pending_community = False
+    r.community_busy = True
+    n = r.release_round_instances(
+        [{'vm0', 'vm1', 'maa', 'maafgo', 'community'}, {'maaend', 'okww'}], 1)
+    check("签到正在进行 → 实例 1 不关，只关 0",
+          n == 1 and closed == [0], '%s / %s' % (n, closed))
+
+    # 11a3. 签到跑完后 busy 归位，才允许按开关收尾
+    reset()
+    r = make_runner()
+    r._booted_vms = {0, 1}
+    r.pending_community = False
+    r.community_busy = False
+    r.done['community'] = True
+    cfg_b = copy.deepcopy(CFG)
+    cfg_b['shutdown_after']['community'] = True
+    r.cfg = cfg_b
+    n = r.release_round_instances(
+        [{'vm0', 'vm1', 'maafgo', 'community'}, {'maaend', 'okww'}], 1)
+    check("签到结束且勾了签完关实例 → 两台都关",
+          n == 2 and sorted(closed) == [0, 1], '%s / %s' % (n, closed))
+
     # 11b. 后续轮次还有 community → 同样要留
     reset()
     r = make_runner()
@@ -275,6 +303,25 @@ try:
           '%s / %s / %s' % (ok, calls, r.pending_community))
     check("签完按开关释放实例 1",
           closed == [1] and r._closed_vms == {1}, '%s / %s' % (closed, r._closed_vms))
+
+    # 11e2. 签到「进行中」必须置 community_busy，跑完再落回来
+    # 否则轮次收尾会把实例关掉（2026-12-07 故障）。这里在 sign 回调里偷看标志。
+    reset()
+    seen = []
+    r = make_runner()
+
+    def _probe_sign(cfg, log=None, stop=None, step=None):
+        seen.append(getattr(r, 'community_busy', None))
+        return True, '已签到'
+
+    a.community_signin = _probe_sign
+    r.pending_community = True
+    r.done['maafgo'] = True
+    r.baseline = {'maafgo': 1.0}
+    r.flush_pending_community({'maafgo', 'community'})
+    check("签到执行期间 community_busy=True，结束后归 False",
+          seen == [True] and r.community_busy is False,
+          '%s / %s' % (seen, r.community_busy))
 
     # 11f. flush：MaaFgo 还没跑完 → 绝不能抢跑
     reset()

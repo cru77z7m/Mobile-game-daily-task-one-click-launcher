@@ -40,7 +40,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.21.5"
+APP_VERSION = "v2.21.6"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -274,20 +274,22 @@ DEFAULT_CONFIG = {
     "community": {
         "enabled": True,
         "emulator_index": 1,           # 用 FGO 那台实例（两个 app 都装在这）
-        "_flow_ver": 3,                # 流程定义版本：和默认值不一致就整体重建
+        "_flow_ver": 4,                # 流程定义版本：和默认值不一致就整体重建
         "apps": [
             {
                 "name": "库街区",
                 "pkg": "com.kurogame.kjq",
                 "activity": "",        # 空 = monkey 启动
-                "start_wait": 10,
+                "start_wait": 14,
                 # 签到工具是个 H5，登录态独立于 App 本身：没登录时怎么点都进不去。
                 # 这种环境问题不该把整趟判失败，另一边的森空岛照旧算完成。
                 "soft": True,
                 "flow": [
                     {"dismiss": ["我知道了", "以后再说"]},
-                    {"wait_text": ["每日补给", "签到奖励", "连签"], "timeout": 25,
-                     "recover": True},
+                    # 首页要 20 秒以上才渲染出「签到奖励」；实例是兜底拉起的时候
+                    # （app 冷启动）更慢，所以给 35 秒 + 重拉一次。
+                    {"wait_text": ["每日补给", "签到奖励", "连签"], "timeout": 35,
+                     "recover": True, "relaunch": True, "relaunch_timeout": 45},
                     # 顶部游戏栏：左「战双帕弥什」右「鸣潮」，是纯图片，只能给坐标。
                     # 但首页默认就停在鸣潮版块，已经能看到「签到奖励」时这一下纯属多余，
                     # 而且坐标一改版就会点空（2026-12-06 实测把签到页切走了）。
@@ -564,8 +566,9 @@ def migrate_config(cfg, ver=None):
 
         if _sig(_c.get("apps")) != _sig((DEFAULT_CONFIG.get("community") or {}).get("apps")):
             _c["apps"] = copy.deepcopy(DEFAULT_CONFIG["community"]["apps"])
-            notes.append("社区签到流程已升级：森空岛改成版区页直接点「签到福利」，"
-                         "库街区的 H5 签到页改按画面定位格子（读不到文字也能签）")
+            _c["_flow_ver"] = int((DEFAULT_CONFIG.get("community") or {}).get("_flow_ver") or 0)
+            notes.append("社区签到流程已升级：库街区首页多等一会儿，实例是兜底拉起"
+                         "（app 冷启动）时会自动重拉一次")
 
     # v2.18：启动编排。默认关闭 = 保持"一趟跑完"的老行为，不打扰老用户。
     if "pipeline" not in cfg:
@@ -3527,6 +3530,23 @@ def _run_flow(cfg, app, name, log, stop_flag, idx=None):
                                         min(12, st.get("timeout", 15)), idx)
                 if hit:
                     continue
+            if st.get("relaunch"):
+                # 实例刚被兜底拉起来时 app 是**冷启动**：首页内容要一分钟以上才出来。
+                # 2026-12-07 实测 14:23:26 启动库街区，等到 14:24:26 还没有「签到奖励」，
+                # 手动 force-stop 重启后 20 秒就全出来了。重拉一次比干等有效。
+                pkg = (app.get("pkg") or "").strip()
+                if pkg:
+                    log("  %s：重拉一次再看（冷启动没加载出来）" % name)
+                    adb_shell(cfg, "am", "force-stop", pkg, idx=idx, timeout=20)
+                    time.sleep(1)
+                    adb_shell(cfg, "monkey", "-p", pkg, "-c",
+                              "android.intent.category.LAUNCHER", "1",
+                              idx=idx, timeout=30)
+                    time.sleep(float(app.get("start_wait", 10)))
+                    nodes, hit = _flow_wait(cfg, st["wait_text"],
+                                            st.get("relaunch_timeout", 40), idx)
+                    if hit:
+                        continue
             if ui_has(nodes, *_NOT_LOGGED_IN):
                 return False, notes + ["需要先登录"]
             if ui_has(nodes, *_CONSENT):
@@ -3680,10 +3700,18 @@ def community_signin(cfg, log=None, stop_flag=None, step=None):
         adb_shell(cfg, "am", "force-stop", pkg, idx=idx, timeout=20)
         sleep(1)
 
-    if failed:
-        detail = "社区签到没完成：%s" % "、".join(failed)
+    if failed or skipped:
+        # 跳过也是没签上。以前只有 failed 才算失败，soft 的库街区被跳过时整趟
+        # 仍返回 True，日志写「社区签到完成」—— 用户根本不会去补签
+        # （2026-12-07 实测：库街区跳过、森空岛成功，结果报完成）。
+        parts = []
+        if failed:
+            parts.append("没完成：%s" % "、".join(failed))
         if skipped:
-            detail += "；跳过：%s" % "、".join(skipped)
+            parts.append("跳过：%s" % "、".join(skipped))
+        detail = "社区签到" + "；".join(parts)
+        if done:
+            detail += "；完成：%s" % "、".join(done)
         log(detail)
         return False, detail
     detail = "社区签到完成：%s" % ("、".join(done) if done else "没有可领的签到")
@@ -4318,6 +4346,11 @@ class Runner:
         self._booted_vms = set()
         self._closed_vms = set()
         self.pending_community = False   # 等 MaaFgo 跑完后才做的社区签到
+        # 社区签到正在跑（已经开跑、还没签完）。pending 只表示"排期还挂着"，
+        # 一开跑就置 False 了，光看它拦不住轮次收尾把实例关掉 —— 2026-12-07
+        # 实测就是：11:56:53 签到开始，11:56:58 release_round_instances 把实例 1
+        # 关了，两个 app 全停在「没到前台（当前 桌面）」。
+        self.community_busy = False
 
     def cancel(self):
         if not self.stop_flag:
@@ -5056,10 +5089,15 @@ class Runner:
             self.log("社区签到：实例%d 已经不在跑了，暂不尝试（先保住排期）" % ci)
             return False
         self.pending_community = False
+        # 从这里到 finally 之间，实例随时可能被轮次收尾关掉 —— 见下面 finally。
+        self.community_busy = True
         self.emit("status", "社区签到（库街区 + 森空岛）…")
         self.baseline["community"] = time.time()
-        ok, detail = community_signin(
-            self.cfg, self.log, lambda: self.stop_flag, self.step)
+        try:
+            ok, detail = community_signin(
+                self.cfg, self.log, lambda: self.stop_flag, self.step)
+        finally:
+            self.community_busy = False
         self.done["community"] = ok
         # 签完立刻按开关收尾，别让实例 N 白开着等后面几轮
         if (bool(self.cfg.get("shutdown_emulator_when_done", True))
@@ -5143,10 +5181,15 @@ class Runner:
             elif k == "community":
                 need.add(int((cfg.get("community") or {}).get("emulator_index", 1)))
         # 社区签到那台实例：排期还没跑必须留着（否则后台监视轮到它时 ADB 早断了，
-        # 2026-12-04 就是这么失败的）；已经跑完但用户没勾「签完关实例」也留着。
+        # 2026-12-04 就是这么失败的）；**正在签**也必须留着（2026-12-07 就是这么失败的：
+        # 签到 11:56:53 开跑，轮次收尾 11:56:58 把实例关了）；
+        # 已经跑完但用户没勾「签完关实例」也留着。
         _ci = int((cfg.get("community") or {}).get("emulator_index", 1))
         if getattr(self, "pending_community", False):
             need.add(_ci)
+        elif getattr(self, "community_busy", False):
+            need.add(_ci)
+            self.log("社区签到还在跑，实例 %d 先留着，等签完再按开关收尾" % _ci)
         elif ("community" in (rounds[done_round - 1] if done_round - 1 < len(rounds) else ())
               and not shutdown_after_flag(cfg, "community")):
             need.add(_ci)
@@ -5806,7 +5849,8 @@ class Runner:
             return False
         want_emu = bool(self.cfg.get("shutdown_emulator_when_done", True))
         want_game = bool(self.cfg.get("okww", {}).get("close_game_when_done", True))
-        need_community = bool(getattr(self, "pending_community", False))
+        need_community = (bool(getattr(self, "pending_community", False))
+                          or bool(getattr(self, "community_busy", False)))
         if not want_emu and not want_game and not need_community:
             self.log("后台监视已关闭（config.json 里 shutdown_emulator_when_done / "
                      "okww.close_game_when_done 都是 false，且没有社区签到排期）")
@@ -5938,7 +5982,8 @@ class Runner:
             any_close = any(close_after(k) for k in ("maa", "maafgo", "community"))
             if (not emu_closed and need_maa
                     and all(self.done.get(k) for k in need_maa)
-                    and not getattr(self, "pending_community", False)):
+                    and not getattr(self, "pending_community", False)
+                    and not getattr(self, "community_busy", False)):
                 if want_emu and any_close:
                     if any(instance_running(cfg, i) for i in started_insts):
                         self.emit("status", "任务完成，正在关闭剩余模拟器…")

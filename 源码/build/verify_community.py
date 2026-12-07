@@ -209,6 +209,17 @@ check("画面定位会点格子并比对前后画面",
 run_src = inspect.getsource(a._run_flow)
 check("_run_flow 支持 soft 放行", 'st.get("soft")' in run_src)
 
+# 冷启动：实例是兜底拉起来的时候 app 首启很慢，首页文字 60 秒都不出来
+#（2026-12-07 实测：14:23:26 启动，14:24:26 仍没有「签到奖励」）。
+home = [s for s in kjq["flow"] if "wait_text" in s and "签到奖励" in s["wait_text"]]
+check("库街区首页等待 ≥35 秒（冷启动）",
+      bool(home) and home[0].get("timeout", 0) >= 35, str(home[:1]))
+check("首页等不到会重拉一次 app",
+      bool(home) and home[0].get("relaunch") is True, str(home[:1]))
+check("_run_flow 支持 relaunch", 'st.get("relaunch")' in run_src)
+check("库街区冷启动 start_wait ≥14 秒",
+      kjq.get("start_wait", 0) >= 14, str(kjq.get("start_wait")))
+
 # 合成一张签到页：4 列灰格 + 底部深色「第N天」标签条，第 4 格染成今天的高亮蓝
 try:
     from PIL import Image as _I, ImageDraw as _D
@@ -293,7 +304,16 @@ check("格子不在视口时翻页找（H5 只暴露可见节点）",
 check("翻完仍找不到就转画面定位",
       "claim_current_webview" in claim_src2)
 
-# -- 8. 图标 / 登记 ---------------------------------------------------------
+# -- 8. 跳过必须算没签上（2026-12-07 故障）-----------------------------------
+# 当时库街区被跳过、森空岛成功，community_signin 仍返回 True，日志写
+# 「社区签到完成」—— 用户以为签了，实际漏了一个。
+_sign_src = inspect.getsource(a.community_signin)
+check("跳过也算失败（不再静默报完成）",
+      "if failed or skipped:" in _sign_src, _sign_src[-600:])
+check("detail 里同时列出完成/跳过",
+      '完成：%s' in _sign_src and '跳过：%s' in _sign_src)
+
+# -- 9. 图标 / 登记 ---------------------------------------------------------
 check("合成图标存在",
       (ROOT / '源码' / 'assets' / 'icons' / 'community.ico').is_file())
 rows_src = inspect.getsource(a.App.instance_rows)
