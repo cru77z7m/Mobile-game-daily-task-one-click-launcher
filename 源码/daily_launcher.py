@@ -40,7 +40,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.21.6"
+APP_VERSION = "v2.21.7"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -1433,21 +1433,9 @@ def plain_launch_targets(cfg, key):
         else:
             exes.append((p, os.path.dirname(p)))
 
-    if key == "community":
-        # 双击「社区签到」= 只把两个 Android app 在模拟器里打开，不跑签到流程
-        cm = cfg.get("community") or {}
-        idx = int(cm.get("emulator_index", 1))
-        mgr = mumu_manager(cfg.get("mumu_root", ""))
-        errs = []
-        if not os.path.isfile(mgr):
-            errs.append("找不到 MuMuManager.exe")
-        apps = [a for a in cm.get("apps", []) if (a.get("pkg") or "").strip()]
-        if not apps:
-            errs.append("社区签到没有配置任何 app")
-        if errs:
-            return [], None, ("；".join(errs))
-        # 用 vm_index 让 plain_launch 把实例拉起来，再由自定义逻辑开 app
-        return [], idx, None
+    # v2.21.7：社区签到的双击已改为「直接跑签到任务」（见 App.sole_start，
+    # 走 run_only + do('start')），不再「仅打开两个 app」。plain_launch 只负责
+    # 其它项的「仅打开程序」，所以这里不再有 community 分支。
 
     if key in ("maaend", "maa", "maafgo", "okww"):
         # 四类脚本都只开 exe 本体。尤其注意：
@@ -1538,23 +1526,6 @@ def plain_launch(cfg, key, log=None):
                 log("已拉起 MuMu 实例 %d（只启动模拟器，不打开应用、不等就绪）"
                     % vm_index)
 
-    # 双击「社区签到」：只把两个 Android app 打开，不跑签到流程
-    if key == "community" and vm_index is not None and not err:
-        adb, serial = adb_serial(cfg, vm_index)
-        if serial:
-            for app in (cfg.get("community") or {}).get("apps", []):
-                pkg = (app.get("pkg") or "").strip()
-                if not pkg:
-                    continue
-                act = (app.get("activity") or "").strip()
-                cmd = (["am", "start", "-n",
-                        pkg + (act if act.startswith(".") else "." + act)]
-                       if act else ["monkey", "-p", pkg,
-                                    "-c", "android.intent.category.LAUNCHER", "1"])
-                run_hidden([adb, "-s", serial, "shell"] + cmd, 30)
-                n += 1
-                if log:
-                    log("已打开 %s（仅打开 app，不做签到）" % app.get("name", pkg))
     return n, err
 
 
@@ -8687,7 +8658,8 @@ class App(VisualShell):
             if not r:
                 continue
             # 小小 tips：紧贴「全选」左边，不另占一行、不遮住轮次说明
-            self.text(hdc, "双击图标 · 只打开程序",
+            # v2.21.7：社区签到的双击改成「直接跑签到」，其余仍是打开程序
+            self.text(hdc, "双击图标 · 开程序/签到",
                       (r[0] - S(146), r[1], r[0] - S(10), r[3]),
                       C["muted"], self.font(9),
                       DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX)
@@ -9018,17 +8990,35 @@ class App(VisualShell):
         return None
 
     def sole_start(self, key):
-        """双击卡片图标 = 只把那个程序打开，不跑任务、不和启动器联动。
+        """双击卡片图标的单独动作。
 
-        和「多选 + 一键启动」的分工要分清：后者才走启动器的完整任务链
-        （自检、分轮编排、等完成、关模拟器/游戏、后台监视）。双击要的只是
-        省得自己翻到目录里找 exe，所以这里只 spawn 一次，什么状态都不改：
-        不设 busy、不写 run_only、不碰勾选和 config.json、不开后台监视。
+        - **社区签到**：双击 = 直接跑一次社区签到任务（库街区 + 森空岛）。
+          复用「只勾社区签到 + 一键启动」那条 Runner 白名单路径：它会先确认
+          模拟器实例在不在跑，没在跑就先拉起来等开机，再做签到，签完按开关
+          收尾关实例。所以这里走 ``run_only={'community'}`` + ``do('start')``，
+          不做「仅打开 app」那套。
+        - **其它项**：仍然只把那个程序打开，不跑任务、不和启动器联动 ——
+          省得自己翻到目录里找 exe，只 spawn 一次、什么状态都不改。
+
+        社区签到这条和「多选 + 一键启动」的区别只是临时白名单：不改勾选、
+        下次一键启动还是原来的选择（和 night_start 同一套机制）。
         """
         item = next((it for it in self.main_rows() if it["key"] == key), None)
         if not item:
             return
         title = item.get("title") or key
+
+        # v2.21.7：双击「社区签到」= 跑签到任务，不再是「仅打开两个 app」。
+        # busy 时忽略，避免和正在跑的任务链抢同一台实例 / 重复签到。
+        if key == "community":
+            if self.busy:
+                self.ui_log("正在跑任务，忽略这次社区签到双击（避免重复签到）")
+                return
+            self.run_only = {"community"}
+            self.ui_log("双击社区签到图标：只跑社区签到（实例没开会先启动模拟器）")
+            self.do("start")            # 内部把 run_only 交给 Runner 再清空
+            return
+
         n, err = plain_launch(self.cfg, key, self.ui_log)
         if n:
             self.status = "已打开程序：%s（未启动任务）" % title

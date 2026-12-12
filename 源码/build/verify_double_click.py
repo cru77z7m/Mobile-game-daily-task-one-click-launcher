@@ -319,6 +319,56 @@ try:
         type(ui).do = orig_do
         ui.busy = False
 
+    # ---- 7b. v2.21.7：双击「社区签到」= 直接跑签到任务 -----------------------
+    # 和其它图标「仅打开程序」不同：社区签到要真的走一次签到流程，复用 Runner
+    # 的白名单路径（run_only={'community'} + do('start')），busy 时不重复签。
+    logs.clear()
+    ui.ui_log = logs.append
+    a.plain_launch = lambda cfg, k, log=None: (1, None)
+    do_calls = []
+    type(ui).do = lambda self, k: do_calls.append(k)
+    try:
+        ui.busy = False
+        ui.run_only = None
+        logs.clear()
+        ui.sole_start('community')
+        check("双击社区签到走 do('start') 跑任务（不是仅打开 app）",
+              do_calls == ['start'], str(do_calls))
+        check("双击社区签到设 only={'community'} 白名单",
+              ui.run_only == {'community'}, str(ui.run_only))
+        check("双击社区签到写明跑签到任务",
+              any('只跑社区签到' in m for m in logs), str(logs))
+
+        # busy 时忽略，避免和正在跑的任务链抢实例 / 重复签到
+        ui.busy = True
+        ui.run_only = None
+        do_calls.clear()
+        logs.clear()
+        ui.sole_start('community')
+        check("busy 时双击社区签到被忽略（不重复签到）",
+              do_calls == [] and any('忽略' in m for m in logs),
+              '%s / %s' % (do_calls, logs))
+    finally:
+        type(ui).do = orig_do
+        ui.busy = False
+        ui.run_only = None
+
+    # 源码层面：入口走白名单、且签到链路自带「先查实例→没开就拉起」
+    src_sole = inspect.getsource(a.App.sole_start)
+    check("sole_start 对 community 设 run_only 并调 do('start')",
+          "run_only = {\"community\"}" in src_sole and "self.do(\"start\")" in src_sole)
+    check("sole_start 对 community 有 busy 拦截",
+          'key == "community"' in src_sole and 'if self.busy' in src_sole)
+    check("签到前 ensure_instance_up 会先查实例在不在跑",
+          'instance_running(cfg, idx)' in inspect.getsource(a.ensure_instance_up))
+    check("ensure_instance_up 实例没起时用 MuMuManager 拉起",
+          '"control"' in inspect.getsource(a.ensure_instance_up)
+          and '"launch"' in inspect.getsource(a.ensure_instance_up))
+    check("community_signin 第一步就调 ensure_instance_up（没起先启动再签）",
+          'ensure_instance_up(cfg, idx, log)' in inspect.getsource(a.community_signin))
+    check("plain_launch 已无「仅打开社区 app」死代码",
+          '仅打开 app，不做签到' not in plsrc)
+
     # ---- 8. single 机制已彻底删除 -------------------------------------------
     r = a.Runner(copy.deepcopy(BASE), lambda *args: None)
     check("Runner 不再有 single 字段", not hasattr(r, 'single'))
@@ -329,10 +379,10 @@ try:
     check("run_only 仍保留（夜间启动还要用）", 'self.run_only' in SRC)
 
     # ---- 9. tips 文案与文档 --------------------------------------------------
-    check("tips 改成「只打开程序」", '双击图标 · 只打开程序' in SRC)
+    check("tips 改成「开程序/签到」", '双击图标 · 开程序/签到' in SRC)
     check("旧文案「只跑这一项」已清除", '只跑这一项' not in SRC)
     check("tips 仍画在全选 chip 左边",
-          '双击图标 · 只打开程序' in inspect.getsource(a.App.draw_shortcuts))
+          '双击图标 · 开程序/签到' in inspect.getsource(a.App.draw_shortcuts))
     rd = (ROOT / 'README.md').read_text(encoding='utf-8')
     check("README 写明双击只打开程序、不跑任务",
           '只打开程序' in rd and '不跑任务' in rd)
