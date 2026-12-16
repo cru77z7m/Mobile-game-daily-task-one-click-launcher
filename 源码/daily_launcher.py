@@ -40,7 +40,7 @@ _TMARK = {}                         # --timing 用的分阶段时间戳
 # 基础
 # ----------------------------------------------------------------------------
 APP_NAME = "一键日常启动器"
-APP_VERSION = "v2.21.7"
+APP_VERSION = "v2.21.8"
 APP_TITLE = APP_NAME
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
@@ -3181,9 +3181,14 @@ _SIGN_TOTAL_RE = re.compile(r"累计签到\s*(\d+)\s*天")
 
 _NOT_LOGGED_IN = ("请输入手机号", "获取验证码", "手机号登录", "登录后")
 _NET_ERROR = ("网络出问题", "网络异常", "请检查网络", "加载失败")
-# 隐私协议 / 用户协议这类授权确认**不由程序代点**：只识别出来报告，
-# 让用户自己在模拟器里点一次，之后就不会再弹。
-_CONSENT = ("亲爱的用户", "用户协议", "隐私政策", "服务协议")
+# 隐私协议 / 用户协议弹窗：2026-12-16 起用户明确授权**代点同意**。
+# 背景：森空岛 app 更新后每次冷启动都会重弹「协议更新／服务协议」，
+# 旧逻辑只报告不点，导致签到每次都卡死。现在自动点「同意」类按钮继续；
+# 绝不点「拒绝」；找不到同意按钮时保留原来的失败报告（宁可停下不瞎点）。
+_CONSENT = ("亲爱的用户", "用户协议", "隐私政策", "服务协议", "协议更新")
+# 协议弹窗上「同意」这个动作的按钮文案（只匹配这些，绝不点「拒绝」）。
+# 森空岛 2026-12-16 实测按钮是「阅读并同意」。
+_CONSENT_AGREE = ("阅读并同意", "同意并继续", "同意并接受", "我已阅读并同意", "同意")
 # 纯提示类弹窗（未成年人模式、新手引导、"以后再说"），点掉不影响任何授权，
 # 而且不点就整页被盖住点不到别的东西。每次出现都顺手关了。
 _POPUP_ACK = ("我知道了", "以后再说", "暂不开启")
@@ -3197,6 +3202,34 @@ def _dismiss_popups(cfg, nodes, idx=None):
             adb_tap(cfg, *ui_center(nd), idx=idx)
             return t
     return ""
+
+
+def _accept_consent(cfg, nodes, log, idx=None, name=""):
+    """协议弹窗代点「同意」：返回 (是否点了, 提示文字)。
+
+    2026-12-16 用户明确授权代点。只点 _CONSENT_AGREE 里的按钮
+    （精确匹配，最具体的文案优先），绝不点「拒绝」。找不到就返回
+    (False, ...) 让调用方按老规则停下报告，不瞎点。
+    点完同意后常紧跟「未成年人模式／我知道了」，顺手一起关掉。
+    """
+    btn = None
+    hit_text = ""
+    for t in _CONSENT_AGREE:
+        nd = ui_find(nodes, t, exact=True)
+        if nd is not None:
+            btn, hit_text = nd, t
+            break
+    if btn is None:
+        return False, "找不到同意按钮，不敢瞎点（避免误点拒绝）"
+    adb_tap(cfg, *ui_center(btn), idx=idx)
+    log("  %s：协议弹窗，已代点「%s」" % (name, hit_text))
+    # 同意后紧跟的提示框（如未成年人模式「我知道了」）一并点掉，
+    # 否则它盖住整页，后面的 wait_text 又等不到目标文字。
+    time.sleep(1.5)
+    more = _dismiss_popups(cfg, ui_nodes(ui_dump(cfg, idx)), idx=idx)
+    if more:
+        log("  %s：代点后续提示「%s」" % (name, more))
+    return True, "已代点协议「%s」" % hit_text
 
 
 def sign_page_total(nodes):
@@ -3521,7 +3554,16 @@ def _run_flow(cfg, app, name, log, stop_flag, idx=None):
             if ui_has(nodes, *_NOT_LOGGED_IN):
                 return False, notes + ["需要先登录"]
             if ui_has(nodes, *_CONSENT):
-                return False, notes + ["需要先手动同意隐私协议（只弹这一次）"]
+                # 协议弹窗：2026-12-16 起代点同意（用户明确授权）。
+                # 点掉后界面会刷新，重新等一次本步的目标文字；这一轮还
+                # 等不到就按老规则失败，别无限循环。
+                did, _ = _accept_consent(cfg, nodes, log, idx, name)
+                if did:
+                    nodes, hit = _flow_wait(cfg, st["wait_text"],
+                                            min(20, st.get("timeout", 15) + 5), idx)
+                    if hit:
+                        continue
+                return False, notes + ["需要先同意隐私协议（代点后仍未进入页面）"]
             if ui_has(nodes, *_NET_ERROR):
                 return False, notes + ["页面网络异常"]
             if st.get("soft"):
@@ -3639,6 +3681,13 @@ def community_signin(cfg, log=None, stop_flag=None, step=None):
             _launch(use_activity=(attempt % 2 == 0))
         if not started:
             log("  ⚠ %s 一直没到前台，下面按现有画面继续试" % name)
+
+        # 协议弹窗前置处理：app 更新后冷启动会弹「协议更新／服务协议」，
+        # 在这里先代点掉，比等 wait_text 超时再处理更快更稳（wait_text 里
+        # 还有一道，两道保险）。
+        pre_nodes = ui_nodes(ui_dump(cfg, idx))
+        if ui_has(pre_nodes, *_CONSENT):
+            _accept_consent(cfg, pre_nodes, log, idx, name)
 
         ok, notes = _run_flow(cfg, app, name, log, stop_flag, idx)
         if not ok:

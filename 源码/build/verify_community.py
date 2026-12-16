@@ -313,6 +313,71 @@ check("跳过也算失败（不再静默报完成）",
 check("detail 里同时列出完成/跳过",
       '完成：%s' in _sign_src and '跳过：%s' in _sign_src)
 
+# -- 8b. 协议弹窗代点（2026-12-16 用户授权）---------------------------------
+# 森空岛 app 更新后每次冷启动重弹「协议更新」，旧逻辑只报告不点 → 签到卡死。
+# 现在自动点「阅读并同意」；绝不点「拒绝」；找不到同意按钮就停下不瞎点。
+check("CONSENT 判据含「协议更新」标题",
+      "协议更新" in a._CONSENT, a._CONSENT)
+check("同意按钮文案含「阅读并同意」",
+      "阅读并同意" in a._CONSENT_AGREE, a._CONSENT_AGREE)
+check("同意按钮文案里没有「拒绝」",
+      all("拒绝" not in t for t in a._CONSENT_AGREE))
+
+# 用今天实测的弹窗 XML 验证：标题「协议更新」+ 两个按钮
+CONSENT_XML = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+<node text="协议更新" bounds="[120,461][600,498]" clickable="false">
+  <node text="《使用许可及服务协议》" bounds="[120,621][510,649]" clickable="false"/>
+  <node text="拒绝" bounds="[215,813][257,844]" clickable="true"/>
+  <node text="阅读并同意" bounds="[432,813][537,844]" clickable="true"/>
+</node>
+</hierarchy>"""
+consent_nodes = a.ui_nodes(CONSENT_XML)
+check("实测弹窗能解析出节点", len(consent_nodes) == 4, consent_nodes)
+check("实测弹窗命中 CONSENT", a.ui_has(consent_nodes, *a._CONSENT))
+
+# mock 掉 ADB 点击和 UI dump，绝不真碰模拟器
+POPUP_XML = """<hierarchy><node text="未成年人模式" bounds="[100,100][600,200]">
+<node text="我知道了" bounds="[300,1100][420,1240]" clickable="true"/></node></hierarchy>"""
+_taps = []
+_real_tap, _real_dump = a.adb_tap, a.ui_dump
+# nodes 是外部传进 _accept_consent 的，所以它内部那次 dump 直接就是「同意后」的界面
+_fake_dump = lambda cfg, idx=None: POPUP_XML
+
+
+try:
+    a.adb_tap = lambda cfg, x, y, **kw: _taps.append((x, y))
+    a.ui_dump = _fake_dump
+    logs = []
+    did, msg = a._accept_consent(cfg0, consent_nodes,
+                                 lambda s: logs.append(s), idx=1, name="森空岛")
+    check("协议弹窗代点返回「已点」", did is True, did)
+    # 「阅读并同意」中心 (432+537)//2=484, (813+844)//2=828
+    check("点的是「阅读并同意」按钮 (484,828)", (484, 828) in _taps, _taps)
+    # 「拒绝」中心 (215+257)//2=236 —— 绝不能点到
+    check("绝不点「拒绝」(236,828)", (236, 828) not in _taps, _taps)
+    # 「我知道了」中心 (300+420)//2=360, (1100+1240)//2=1170
+    check("代点后关掉未成年人「我知道了」", (360, 1170) in _taps, _taps)
+    check("日志写了代点", any("代点" in s for s in logs), logs)
+
+    # 找不到任何同意按钮时：返回 False，一个都不点（宁可停下不瞎点）
+    _taps.clear()
+    NO_AGREE = [{"text": "服务协议", "desc": "", "x1": 10, "y1": 10,
+                 "x2": 100, "y2": 40, "w": 90, "h": 30, "clickable": False}]
+    did2, _ = a._accept_consent(cfg0, NO_AGREE, lambda s: None, idx=1, name="测试")
+    check("找不到同意按钮时返回未点", did2 is False, did2)
+    check("找不到同意按钮时一个都不点", _taps == [], _taps)
+finally:
+    a.adb_tap, a.ui_dump = _real_tap, _real_dump
+
+# 接线：前置检测 + wait_text 超时兜底，两道保险都调了代点函数
+_sign_src2 = inspect.getsource(a.community_signin)
+_flow_src = inspect.getsource(a._run_flow)
+check("app 启动后前置检测协议弹窗",
+      "ui_has(pre_nodes, *_CONSENT)" in _sign_src2, _sign_src2[-500:])
+check("wait_text 超时也代点协议",
+      "_accept_consent" in _flow_src and "代点后仍未进入页面" in _flow_src)
+
 # -- 9. 图标 / 登记 ---------------------------------------------------------
 check("合成图标存在",
       (ROOT / '源码' / 'assets' / 'icons' / 'community.ico').is_file())
